@@ -6,11 +6,14 @@
 --   Main Dungeon: Place 80862109700822
 -- ============================================================================
 
-local PathfindingService = game:GetService("PathfindingService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
+local okVIM, VirtualInputManager = pcall(game.GetService, game, "VirtualInputManager")
+if not okVIM then
+    VirtualInputManager = nil
+end
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -45,6 +48,7 @@ local DEFAULT_CONFIG = {
     PrioritizeLethal = true,
     CombatHealThreshold = 0.45,     -- 0.10 .. 0.90
     AutoSummonBoss = true,
+    AutoMinigame = true,
     UseOvercharge = true,
     UseGearSkills = true,
     UseSpecialSkills = true,        -- Picks/SummonPicker, KnifeVolley, BlessVolley
@@ -59,6 +63,7 @@ local DEFAULT_CONFIG = {
     SkillPriority = {},             -- Ordered array of action IDs (#1 runs first)
 
     -- Tab 4: Adventure (Camp, Craft, Awaken, Trader, Bounty, Drafts, Voting, Gather)
+    InstantRemotePrompts = true,
     AutoCraftGear = true,
     AutoCraftConsumables = true,
     AutoEquipGear = true,
@@ -83,9 +88,7 @@ local DEFAULT_CONFIG = {
 
     -- Tab 5: Settings
     LoopInterval = 0.25,            -- 0.10 .. 1.00s
-    MovementMode = "Pathfind + Sprint", -- "Pathfind + Sprint" | "Direct Walk + Sprint" | "Velocity Glide"
-    AutoSprint = true,              -- Uses game's legal 24-speed Sprint while moving
-    GatherWalkTimeout = 8,          -- 3 .. 20s
+    PromptCooldown = 0.45,          -- 0.15 .. 2.50s per-target remote/prompt cooldown
 }
 
 env.GrimwildsAutoConfig = env.GrimwildsAutoConfig or {}
@@ -106,7 +109,6 @@ end
 local Running = true
 local Connections = {}
 local LoadedWindow = nil
-local ActiveTweenCleanup = nil
 local LastTeleportFailedAt = 0
 
 -- Executor threads run at Identity 8 (RobloxScript), which blocks native game ModuleScript
@@ -134,10 +136,6 @@ end
 
 env.GrimwildsAutoCleanup = function()
     Running = false
-    if type(ActiveTweenCleanup) == "function" then
-        pcall(ActiveTweenCleanup)
-        ActiveTweenCleanup = nil
-    end
     for i = #Connections, 1, -1 do
         local c = Connections[i]
         if c and c.Disconnect then
@@ -514,6 +512,14 @@ local function createUI()
             end,
         }, "AutoSummonBoss")
 
+        CombatLeft:Toggle({
+            Name = "Auto Minigame (All QTE/Stealth/Riddles)",
+            Default = Config.AutoMinigame,
+            Callback = function(state)
+                Config.AutoMinigame = state
+            end,
+        }, "AutoMinigame")
+
         CombatRight:Toggle({
             Name = "Use Wizard Overcharge",
             Default = Config.UseOvercharge,
@@ -682,6 +688,14 @@ local function createUI()
         -- ====================================================================
         local AdvLeft = AdventureTab:Section({ Side = "Left" })
         local AdvRight = AdventureTab:Section({ Side = "Right" })
+
+        AdvLeft:Toggle({
+            Name = "Instant Remote Prompts (No Tween)",
+            Default = Config.InstantRemotePrompts,
+            Callback = function(state)
+                Config.InstantRemotePrompts = state
+            end,
+        }, "InstantRemotePrompts")
 
         AdvLeft:Toggle({
             Name = "Auto Craft Gear",
@@ -883,42 +897,16 @@ local function createUI()
             end,
         }, "LoopInterval")
 
-        SetLeft:Dropdown({
-            Name = "Movement Mode (Anti-Rubberband)",
-            Multi = false,
-            Required = true,
-            Options = { "Pathfind + Sprint", "Direct Walk + Sprint", "Velocity Glide" },
-            Default = (Config.MovementMode == "Direct Walk + Sprint" and 2)
-                or (Config.MovementMode == "Velocity Glide" and 3)
-                or 1,
-            Callback = function(val)
-                local picked = normalizeDropdownValue(val, "Pathfind + Sprint")
-                if picked == "Direct Walk + Sprint" or picked == "Velocity Glide" then
-                    Config.MovementMode = picked
-                else
-                    Config.MovementMode = "Pathfind + Sprint"
-                end
-            end,
-        }, "MovementMode")
-
-        SetLeft:Toggle({
-            Name = "Auto Sprint (Legal 24 Speed)",
-            Default = Config.AutoSprint,
-            Callback = function(state)
-                Config.AutoSprint = state
-            end,
-        }, "AutoSprint")
-
         SetLeft:Slider({
-            Name = "Move / Path Timeout (s)",
-            Default = math.clamp(math.round(Config.GatherWalkTimeout), 3, 20),
-            Minimum = 3,
-            Maximum = 20,
-            Precision = 0,
+            Name = "Prompt Cooldown (s)",
+            Default = math.clamp(tonumber(Config.PromptCooldown) or 0.45, 0.15, 2.50),
+            Minimum = 0.15,
+            Maximum = 2.50,
+            Precision = 2,
             Callback = function(val)
-                Config.GatherWalkTimeout = math.clamp(math.round(tonumber(val) or 8), 3, 20)
+                Config.PromptCooldown = math.clamp(tonumber(val) or 0.45, 0.15, 2.50)
             end,
-        }, "GatherWalkTimeout")
+        }, "PromptCooldown")
 
         pcall(function()
             MacLib:SetFolder("GrimwildsAuto")
@@ -1095,6 +1083,87 @@ local function runDungeon()
         InteractRequest = Remotes:WaitForChild("InteractRequest")
     end)
 
+    -- Build Complete Riddle Knowledge Base (Dynamic from Encounters.RiddlingRaven + Normalized Fallback)
+    local function normalizeRiddleKey(str)
+        if type(str) ~= "string" then return "" end
+        local clean = str:gsub("<[^>]+>", ""):lower()
+        clean = clean:gsub("[“”\"'%.,%!%?%:%;%-%(%)%[%]%{%}]", " ")
+        clean = clean:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        return clean
+    end
+
+    local RIDDLE_SOLUTIONS = {
+        -- Static normalized fallback pairs (substring keyword -> exact answer)
+        { Key = "have a bed but never sleep", Ans = "A river" },
+        { Key = "more of me you take the more of me you leave behind", Ans = "Footsteps" },
+        { Key = "light as a feather yet the strongest man alive", Ans = "His breath" },
+        { Key = "go up and never come down", Ans = "Your age" },
+        { Key = "must be broken before you can use it", Ans = "An egg" },
+        { Key = "plenty of teeth but i have never bitten", Ans = "A comb" },
+        { Key = "have one eye yet i have never seen", Ans = "A needle" },
+        { Key = "fill a great hall yet i take up no room", Ans = "Light" },
+        { Key = "feed me and i grow give me a drink", Ans = "Fire" },
+        { Key = "forests with no trees rivers with no water", Ans = "A map" },
+        { Key = "can catch me but you can never throw me", Ans = "A cold" },
+        { Key = "one who makes me sells me", Ans = "A coffin" },
+        { Key = "belongs to you yet other people use it", Ans = "Your name" },
+        { Key = "can you keep even after you have given it", Ans = "Your word" },
+        { Key = "answer every call though i have no mouth", Ans = "An echo" },
+        { Key = "always on my way but i never arrive", Ans = "Tomorrow" },
+        { Key = "four legs at dawn two at noon", Ans = "A man" },
+        { Key = "more of me there is the less of anything you see", Ans = "Darkness" },
+        { Key = "say my name and i am gone", Ans = "Silence" },
+        { Key = "head and a tail but no body", Ans = "A coin" },
+        { Key = "two bodies have i joined into one", Ans = "An hourglass" },
+        { Key = "can be cracked i can be made", Ans = "A joke" },
+        { Key = "born in fire beaten and drowned", Ans = "A sword" },
+        { Key = "walks all day upon its head", Ans = "A horseshoe nail" },
+        { Key = "poor have it the rich need it", Ans = "Nothing" },
+        { Key = "each dawn i lie at your feet", Ans = "Your shadow" },
+    }
+
+    local RIDDLE_EXACT_MAP = {}
+    for _, entry in ipairs(RIDDLE_SOLUTIONS) do
+        RIDDLE_EXACT_MAP[entry.Key] = normalizeRiddleKey(entry.Ans)
+    end
+
+    callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+        pcall(function()
+            local encFolder = ReplicatedStorage:FindFirstChild("Data") and ReplicatedStorage.Data:FindFirstChild("Encounters")
+            local rrMod = encFolder and encFolder:FindFirstChild("RiddlingRaven")
+            local rrData = rrMod and require(rrMod)
+            if type(rrData) == "table" and type(rrData.Riddles) == "table" then
+                for _, tierGroup in ipairs(rrData.Riddles) do
+                    if type(tierGroup) == "table" then
+                        for _, r in ipairs(tierGroup) do
+                            local qNorm = normalizeRiddleKey(r.Question)
+                            local ans = type(r.Answers) == "table" and r.Answers[r.Correct] or nil
+                            local aNorm = normalizeRiddleKey(ans)
+                            if qNorm ~= "" and aNorm ~= "" then
+                                RIDDLE_EXACT_MAP[qNorm] = aNorm
+                                table.insert(RIDDLE_SOLUTIONS, { Key = qNorm, Ans = ans })
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end)
+
+    local function solveRiddleAnswerFromText(questionText)
+        local qNorm = normalizeRiddleKey(questionText)
+        if qNorm == "" then return nil end
+        if RIDDLE_EXACT_MAP[qNorm] then
+            return RIDDLE_EXACT_MAP[qNorm]
+        end
+        for _, entry in ipairs(RIDDLE_SOLUTIONS) do
+            if entry.Key ~= "" and qNorm:find(entry.Key, 1, true) then
+                return normalizeRiddleKey(entry.Ans)
+            end
+        end
+        return nil
+    end
+
     -- Keep optional data references live if needed by extensions
     local _optionalModules = { CampData, AwakenData, VendorsData, BountyData }
     _optionalModules = _optionalModules
@@ -1195,281 +1264,22 @@ local function runDungeon()
     end
 
     -- ========================================================================
-    -- ANTI-RUBBERBAND NATIVE MOVEMENT ENGINE (NO TWEEN / NO ANCHOR / NO NOCLIP)
-    -- Uses PathfindingService + Humanoid:MoveTo + Legal In-Game Sprint (24 studs/s)
+    -- GATHER MINIGAME ACTIVITY CHECK (ZERO TWEEN / ZERO CHARACTER MOVEMENT)
     -- ========================================================================
-    local function isMovementStateValid(allowedStates)
-        local st = ClientHandler.State
-        if allowedStates and allowedStates[st] then
+    local function isAnyGatherMinigameOpen()
+        if UI.Gather and UI.Gather.StrikeVein then
             return true
         end
-        if st == "Gather" then
-            return true
-        end
-        local okRP, inRP = pcall(UI.InRunPhase, UI)
-        return okRP and inRP == true
-    end
-
-    local function flatDistance(a, b)
-        local dx = a.X - b.X
-        local dz = a.Z - b.Z
-        return math.sqrt(dx * dx + dz * dz)
-    end
-
-    local function shouldObstacleJump(char, hrp, moveDir)
-        if moveDir.Magnitude < 0.05 then
-            return false
-        end
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = { char }
-        -- Low shin/knee ray check (jumps rocks/roots/steps without jumping at tall walls)
-        local lowOrigin = hrp.Position - Vector3.new(0, 1.4, 0)
-        local headOrigin = hrp.Position + Vector3.new(0, 1.8, 0)
-        local lowHit = workspace:Raycast(lowOrigin, moveDir.Unit * 3.2, params)
-        if lowHit and lowHit.Instance and lowHit.Instance.CanCollide then
-            local highHit = workspace:Raycast(headOrigin, moveDir.Unit * 3.2, params)
-            if not (highHit and highHit.Instance and highHit.Instance.CanCollide) then
-                return true
+        if InteractableHandler and type(InteractableHandler.Interactables) == "table" then
+            for _, obj in pairs(InteractableHandler.Interactables) do
+                if type(obj) == "table" and obj.Name == "Feat" then
+                    if obj.Game and not obj.Game.Over then
+                        return true
+                    end
+                end
             end
         end
         return false
-    end
-
-    local function computeReachableWaypoints(startPos, goalPos)
-        local agentParams = {
-            AgentRadius = 1.8,
-            AgentHeight = 5.0,
-            AgentCanJump = true,
-            WaypointSpacing = 4.0,
-        }
-
-        local candidateGoals = {
-            goalPos,
-            goalPos + Vector3.new(3.2, 0, 0),
-            goalPos + Vector3.new(-3.2, 0, 0),
-            goalPos + Vector3.new(0, 0, 3.2),
-            goalPos + Vector3.new(0, 0, -3.2),
-        }
-
-        for _, testGoal in ipairs(candidateGoals) do
-            local okPath, waypoints = pcall(function()
-                local path = PathfindingService:CreatePath(agentParams)
-                path:ComputeAsync(startPos, testGoal)
-                if path.Status == Enum.PathStatus.Success then
-                    return path:GetWaypoints()
-                end
-                return nil
-            end)
-            if okPath and type(waypoints) == "table" and #waypoints >= 2 then
-                return waypoints
-            end
-        end
-        return nil
-    end
-
-    local function tweenToPosition(targetPos, maxTimeout, watchModel, allowedStates)
-        local char = LocalPlayer.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not (char and hum and hrp and typeof(targetPos) == "Vector3") then
-            return false
-        end
-
-        local arrivalRadius = 4.0
-        local initDist = (hrp.Position - targetPos).Magnitude
-        if flatDistance(hrp.Position, targetPos) <= arrivalRadius and math.abs(hrp.Position.Y - targetPos.Y) <= 7 then
-            return true
-        end
-
-        -- Engage game's legal Sprint speed (RunSystem.Speed == 24) while moving
-        local savedWalk = nil
-        if Config.AutoSprint and RunSystem and type(RunSystem.Speed) == "number" and type(RunSystem.Walk) == "number" then
-            savedWalk = RunSystem.Walk
-            RunSystem.Walk = RunSystem.Speed
-        end
-
-        local estWalkTime = (initDist / (Config.AutoSprint and 18 or 12)) + 3.5
-        local budget = math.max(tonumber(maxTimeout) or Config.GatherWalkTimeout or 8, estWalkTime)
-        local deadline = os.clock() + math.min(budget, 25)
-
-        local cleanedUp = false
-        local function stopMovement()
-            if cleanedUp then return end
-            cleanedUp = true
-            if savedWalk ~= nil and RunSystem then
-                RunSystem.Walk = savedWalk
-            end
-            pcall(function()
-                if hum and hum.Parent and hrp and hrp.Parent then
-                    hum:MoveTo(hrp.Position)
-                end
-                if Config.MovementMode == "Velocity Glide" and hrp and hrp.Parent then
-                    hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
-                end
-            end)
-            if ActiveTweenCleanup == stopMovement then
-                ActiveTweenCleanup = nil
-            end
-        end
-
-        ActiveTweenCleanup = stopMovement
-
-        local function shouldAbort()
-            if not Running or not Config.Enabled then return true end
-            if not (char.Parent and hum.Parent and hrp.Parent and hum.Health > 0) then return true end
-            if watchModel ~= nil and not watchModel.Parent then return true end
-            if UI.Gather and UI.Gather.StrikeVein then return true end
-            if not isMovementStateValid(allowedStates) then return true end
-            if os.clock() >= deadline then return true end
-            return false
-        end
-
-        local function hasArrived()
-            if UI.Gather and UI.Gather.StrikeVein then
-                return true
-            end
-            return flatDistance(hrp.Position, targetPos) <= arrivalRadius
-                and math.abs(hrp.Position.Y - targetPos.Y) <= 8
-        end
-
-        local reached = false
-        local mode = Config.MovementMode or "Pathfind + Sprint"
-
-        local okLoop = pcall(function()
-            -- Mode C: Unanchored Legal-Speed Velocity Glide (no Anchored, no CFrame teleport)
-            if mode == "Velocity Glide" then
-                local glideSpeed = Config.AutoSprint and 22 or 16
-                while not shouldAbort() do
-                    if hasArrived() then
-                        reached = true
-                        break
-                    end
-                    local flat = Vector3.new(targetPos.X - hrp.Position.X, 0, targetPos.Z - hrp.Position.Z)
-                    if flat.Magnitude > 0.2 then
-                        local dir = flat.Unit
-                        if shouldObstacleJump(char, hrp, dir) then
-                            hum.Jump = true
-                        end
-                        hum:Move(dir, false)
-                        hrp.AssemblyLinearVelocity = Vector3.new(
-                            dir.X * glideSpeed,
-                            hrp.AssemblyLinearVelocity.Y,
-                            dir.Z * glideSpeed
-                        )
-                    end
-                    task.wait(0.05)
-                end
-                return
-            end
-
-            -- Mode A: PathfindingService + Humanoid:MoveTo (with automatic Direct fallback)
-            local waypoints = nil
-            if mode == "Pathfind + Sprint" then
-                waypoints = computeReachableWaypoints(hrp.Position, targetPos)
-            end
-
-            if waypoints and #waypoints >= 2 then
-                local wpIdx = 2
-                while wpIdx <= #waypoints and not shouldAbort() do
-                    if hasArrived() then
-                        reached = true
-                        break
-                    end
-
-                    local wp = waypoints[wpIdx]
-                    if wp.Action == Enum.PathWaypointAction.Jump then
-                        hum.Jump = true
-                    end
-
-                    hum:MoveTo(wp.Position)
-                    local wpStart = os.clock()
-                    local lastCheckPos = hrp.Position
-                    local lastProgressAt = os.clock()
-
-                    while not shouldAbort() do
-                        if hasArrived() then
-                            reached = true
-                            return
-                        end
-                        if flatDistance(hrp.Position, wp.Position) <= 3.2 then
-                            break
-                        end
-
-                        -- Re-issue MoveTo periodically (Roblox MoveTo times out after 8s if not refreshed)
-                        if os.clock() - wpStart >= 1.2 then
-                            wpStart = os.clock()
-                            hum:MoveTo(wp.Position)
-                        end
-
-                        -- Stuck detection -> Jump & recompute path if blocked
-                        if (hrp.Position - lastCheckPos).Magnitude >= 1.0 then
-                            lastCheckPos = hrp.Position
-                            lastProgressAt = os.clock()
-                        elseif os.clock() - lastProgressAt >= 0.65 then
-                            hum.Jump = true
-                            local newWps = computeReachableWaypoints(hrp.Position, targetPos)
-                            if newWps and #newWps >= 2 then
-                                waypoints = newWps
-                                wpIdx = 1 -- will increment to 2 below
-                            end
-                            break
-                        end
-
-                        local flatStep = Vector3.new(wp.Position.X - hrp.Position.X, 0, wp.Position.Z - hrp.Position.Z)
-                        if shouldObstacleJump(char, hrp, flatStep) then
-                            hum.Jump = true
-                        end
-
-                        task.wait(0.06)
-                    end
-
-                    wpIdx = wpIdx + 1
-                end
-            end
-
-            -- Mode B / Final Approach: Direct Humanoid:MoveTo with obstacle jump & sidestep unstick
-            local lastMoveIssue = 0
-            local lastPos = hrp.Position
-            local lastMovedAt = os.clock()
-            local sideFlip = 1
-
-            while not reached and not shouldAbort() do
-                if hasArrived() then
-                    reached = true
-                    break
-                end
-
-                local now = os.clock()
-                if now - lastMoveIssue >= 0.35 then
-                    lastMoveIssue = now
-                    hum:MoveTo(targetPos)
-                end
-
-                local flatDir = Vector3.new(targetPos.X - hrp.Position.X, 0, targetPos.Z - hrp.Position.Z)
-                if shouldObstacleJump(char, hrp, flatDir) then
-                    hum.Jump = true
-                end
-
-                if (hrp.Position - lastPos).Magnitude >= 0.9 then
-                    lastPos = hrp.Position
-                    lastMovedAt = now
-                elseif now - lastMovedAt >= 0.70 and flatDir.Magnitude > 0.2 then
-                    -- Unstick sidestep + jump around corner/tree
-                    lastMovedAt = now
-                    sideFlip = -sideFlip
-                    local perp = Vector3.new(-flatDir.Unit.Z * sideFlip, 0, flatDir.Unit.X * sideFlip)
-                    hum.Jump = true
-                    hum:MoveTo(hrp.Position + (flatDir.Unit * 4) + (perp * 4.5))
-                    task.wait(0.28)
-                end
-
-                task.wait(0.06)
-            end
-        end)
-
-        stopMovement()
-        return okLoop and (reached or hasArrived())
     end
 
     -- ========================================================================
@@ -1650,7 +1460,7 @@ local function runDungeon()
     -- 3. HIGH-PRIORITY INTERRUPTS (RUN BEFORE STATE MACHINE EVERY TICK)
     -- ========================================================================
     local function handleInterrupts()
-        -- 1. WardenStruggle QTE (Exact-Timing Remote — Guaranteed "Great")
+        -- 1. WardenStruggle & CovenStruggle QTE (Real-Time Server-Synced Exact Center — Guaranteed "Great")
         local char = LocalPlayer.Character
         if Config.AutoStruggleQTE
             and char
@@ -1659,20 +1469,24 @@ local function runDungeon()
             and char:GetAttribute("StruggleSealed") ~= true
         then
             local struggleId = char:GetAttribute("StruggleId")
-            local struggleStart = char:GetAttribute("StruggleStart") or 0
-            local fromVal = char:GetAttribute("StruggleFrom") or 0.5
-            local toVal = char:GetAttribute("StruggleTo") or 0.58
+            local struggleStart = tonumber(char:GetAttribute("StruggleStart")) or 0
+            local strugglePeriod = math.max(tonumber(char:GetAttribute("StrugglePeriod")) or 1, 0.1)
+            local fromVal = tonumber(char:GetAttribute("StruggleFrom")) or 0.5
+            local toVal = tonumber(char:GetAttribute("StruggleTo")) or 0.58
+            local exactCenter = (fromVal + toVal) / 2
+            local targetServerTime = struggleStart + (exactCenter * strugglePeriod)
             local serverNow = workspace:GetServerTimeNow()
 
-            if struggleId and not firedStruggleIds[struggleId] and serverNow >= struggleStart then
+            if struggleId and not firedStruggleIds[struggleId] and serverNow >= (targetServerTime - 0.015) then
                 firedStruggleIds[struggleId] = true
-                local exactCenter = (fromVal + toVal) / 2
                 setStatus("Struggle QTE: Perfect Hit!")
                 pcall(function()
                     PlayerRequest:FireServer("WardenStruggle", struggleId, exactCenter)
                 end)
+            else
+                setStatus("Struggle QTE: Syncing Dial...")
             end
-            return true, 0.03
+            return true, 0.01
         end
 
         -- 2. RunEnd Screen (with AutoRecoverTeleport Watchdog)
@@ -1881,7 +1695,205 @@ local function runDungeon()
 
     -- ========================================================================
     -- 4. ADVANCED TURN-BASED COMBAT ENGINE (State == "Game")
+    --    Includes AimRings Multi-Part Boss Weakpoints, Silvereye RiddlePlate
+    --    Solver, Gloomhang "Spotted" Eye Guard, OathSeal Rite & QuiverUI!
     -- ========================================================================
+    local function getEnemyCandidateParts(enemyModel)
+        if not enemyModel then
+            return { false }
+        end
+        local aimPartsStr = enemyModel:GetAttribute("AimParts")
+        local noBody = (enemyModel:GetAttribute("AimNoBody") == true)
+        if type(aimPartsStr) ~= "string" or aimPartsStr == "" then
+            return { false }
+        end
+
+        local activeWeakpoints = {}
+        local normalParts = {}
+        for rawPart in string.gmatch(aimPartsStr, "[^,]+") do
+            local partName = rawPart:gsub("^%s+", ""):gsub("%s+$", "")
+            if partName ~= "" then
+                local ringVal = enemyModel:GetAttribute("AimRing" .. partName)
+                local snapVal = enemyModel:GetAttribute("AimSnap" .. partName)
+                if (type(ringVal) == "number" and ringVal > 0) or snapVal == true then
+                    table.insert(activeWeakpoints, partName)
+                else
+                    table.insert(normalParts, partName)
+                end
+            end
+        end
+
+        local orderedParts = {}
+        for _, p in ipairs(activeWeakpoints) do
+            table.insert(orderedParts, p)
+        end
+        if not noBody then
+            table.insert(orderedParts, false) -- false represents Body (Part = nil)
+        end
+        for _, p in ipairs(normalParts) do
+            table.insert(orderedParts, p)
+        end
+        if #orderedParts == 0 then
+            table.insert(orderedParts, false)
+        end
+        return orderedParts
+    end
+
+    local function getRiddlePlateTargetOrder()
+        if not Config.AutoMinigame then
+            return nil, false
+        end
+        local rp = UI.RiddlePlateUI
+        if not (rp and rp.Frame and rp.Frame.Visible and type(rp.Answers) == "table" and #rp.Answers > 0) then
+            return nil, false
+        end
+
+        -- Gather all visible text inside RiddlePlate Frame to extract Silvereye's riddle question
+        local combinedQuestion = ""
+        for _, desc in ipairs(rp.Frame:GetDescendants()) do
+            if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" then
+                combinedQuestion = combinedQuestion .. " " .. desc.Text
+            end
+        end
+        local expectedAnsNorm = solveRiddleAnswerFromText(combinedQuestion)
+
+        local function resolveAnswerEnemyOrder(ansEntry)
+            if type(ansEntry) ~= "table" then return nil end
+            local model = nil
+            local src = ansEntry.Source
+            if type(src) == "table" then
+                if typeof(src.Character) == "Instance" then
+                    model = src.Character
+                elseif type(src.Order) == "number" then
+                    return src.Order
+                elseif type(src.Name) == "string" and workspace:FindFirstChild("Enemies") then
+                    model = workspace.Enemies:FindFirstChild(src.Name)
+                end
+            end
+            if not model and typeof(ansEntry.Head) == "Instance" then
+                model = ansEntry.Head:FindFirstAncestorOfClass("Model")
+            end
+            if model and (model:GetAttribute("Health") or 0) > 0 and not model:GetAttribute("Dead") then
+                return model:GetAttribute("Order")
+            end
+            return nil
+        end
+
+        if expectedAnsNorm then
+            for _, entry in ipairs(rp.Answers) do
+                local chipNorm = normalizeRiddleKey(entry.Text)
+                if chipNorm ~= "" and (chipNorm == expectedAnsNorm or chipNorm:find(expectedAnsNorm, 1, true) or expectedAnsNorm:find(chipNorm, 1, true)) then
+                    local ord = resolveAnswerEnemyOrder(entry)
+                    if ord ~= nil then
+                        return ord, true
+                    end
+                end
+            end
+        end
+
+        -- Fallback if riddle text isn't matched yet: check if any answer chip matches any known canonical riddle answer
+        local canonicalSet = {}
+        for _, r in ipairs(RIDDLE_SOLUTIONS) do
+            canonicalSet[normalizeRiddleKey(r.Ans)] = true
+        end
+        local matchedOrders = {}
+        for _, entry in ipairs(rp.Answers) do
+            if canonicalSet[normalizeRiddleKey(entry.Text)] then
+                local ord = resolveAnswerEnemyOrder(entry)
+                if ord ~= nil then
+                    table.insert(matchedOrders, ord)
+                end
+            end
+        end
+        if #matchedOrders == 1 then
+            return matchedOrders[1], true
+        end
+
+        return nil, true
+    end
+
+    local function isGloomhangEyeOpening()
+        if not Config.AutoMinigame then
+            return false
+        end
+        local folder = workspace:FindFirstChild("Enemies")
+        if not folder then return false end
+        for _, enemy in ipairs(folder:GetChildren()) do
+            if (enemy:GetAttribute("Health") or 0) > 0 and not enemy:GetAttribute("Dead") then
+                for attrName, attrVal in pairs(enemy:GetAttributes()) do
+                    if type(attrVal) == "string" then
+                        local lowK = attrName:lower()
+                        local lowV = attrVal:lower()
+                        if (lowK:find("intent") or lowK:find("action") or lowK:find("move") or lowK:find("cast") or lowK:find("skill") or lowK:find("next"))
+                            and (lowV:find("gloomhangeye") or lowV:find("the eye opens") or lowV:find("eyeopens"))
+                        then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function tryAutoArmQuiverAndOath(char, isMyTurn, isSubUnit)
+        if not (isMyTurn and not isSubUnit and Config.UseSpecialSkills) then
+            return false
+        end
+
+        -- A. Ranger QuiverUI: automatically arm an available special arrow before attacking
+        local quiver = UI.DeckHeart and UI.DeckHeart.QuiverUI
+        if quiver and not quiver.Busy then
+            local okUsable, usable = pcall(quiver.Usable, quiver)
+            if okUsable and usable then
+                local okRead, slots, pickedSlot = pcall(quiver.Read, quiver, char)
+                if okRead and type(slots) == "table" and pickedSlot == nil then
+                    for slotIdx, arrowId in ipairs(slots) do
+                        if arrowId then
+                            setStatus("Combat: Arming Arrow (" .. tostring(arrowId) .. ")")
+                            pcall(quiver.PickSlot, quiver, slotIdx)
+                            task.wait(0.12)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        -- B. OathSeal Active Rite: trigger non-harmful ready Shrine Oath rites
+        local seal = UI.OathSeal
+        if seal then
+            if seal.Seal and seal.Seal:FindFirstChild("Choice") and seal.Seal.Choice.Visible and type(seal.Offer) == "table" then
+                setStatus("Combat: Oath Choice #1")
+                pcall(seal.Pick, seal, 1)
+                task.wait(0.15)
+                if not UI:IsMyTurn() then
+                    return true
+                end
+            end
+
+            local okClick, clickable = pcall(seal.Clickable, seal)
+            local okEntry, entry = pcall(seal.Entry, seal)
+            if okClick and clickable and okEntry and type(entry) == "table" then
+                -- Skip ShrineTithe (costs Gold/HP every turn) and targeted rites that need manual selection
+                if entry.Id ~= "ShrineTithe" and entry.RiteTarget ~= "Enemy" and entry.RiteTarget ~= "Ally" then
+                    setStatus("Combat: Activating Oath Rite...")
+                    pcall(seal.Use, seal)
+                    task.wait(0.18)
+                    if seal.Seal and seal.Seal:FindFirstChild("Choice") and seal.Seal.Choice.Visible and type(seal.Offer) == "table" then
+                        pcall(seal.Pick, seal, 1)
+                        task.wait(0.15)
+                    end
+                    if not UI:IsMyTurn() then
+                        return true
+                    end
+                end
+            end
+        end
+
+        return false
+    end
+
     local function getSortedEnemies()
         local list = {}
         local folder = workspace:FindFirstChild("Enemies")
@@ -2060,6 +2072,23 @@ local function runDungeon()
             end
 
             local orderedEnemies = orderTargetsForDamage(enemies, desc.EffectiveDmg)
+            local kvRiddleOrder, kvRiddleActive = getRiddlePlateTargetOrder()
+            if kvRiddleActive then
+                if kvRiddleOrder == nil then
+                    pcall(UI.CancelSkillSelection, UI)
+                    pcall(kv.Clear, kv)
+                    return nil
+                end
+                local onlyRiddle = {}
+                for _, e in ipairs(orderedEnemies) do
+                    if e.Order == kvRiddleOrder then
+                        table.insert(onlyRiddle, e)
+                    end
+                end
+                if #onlyRiddle > 0 then
+                    orderedEnemies = onlyRiddle
+                end
+            end
             local volleyDeadline = os.clock() + 3.5
 
             for startIdx = 1, #orderedEnemies do
@@ -2228,20 +2257,45 @@ local function runDungeon()
             return nil
         end
 
-        -- Single-Target / Sweep Enemy Attack (iterates candidates to bypass Intercepts/Covers/GazeLocked)
+        -- Single-Target / Sweep Enemy Attack (iterates candidates + AimRings weakpoint/body parts!)
+        local riddleOrder, riddleActive = getRiddlePlateTargetOrder()
+        if riddleActive and (info.AllTargets or info.Shape == "Sweep") and #enemies > 1 then
+            -- Never cleave wrong Raven Sisters while Silvereye's RiddlePlate is active!
+            return nil
+        end
+
         local candidateTargets = orderTargetsForDamage(enemies, desc.EffectiveDmg)
+        if riddleOrder ~= nil then
+            local prioritized = {}
+            for _, e in ipairs(candidateTargets) do
+                if e.Order == riddleOrder then
+                    table.insert(prioritized, e)
+                end
+            end
+            if #prioritized > 0 then
+                candidateTargets = prioritized
+            end
+        end
+
         for _, enemy in ipairs(candidateTargets) do
             if not (UI:IsMyTurn() or (Config.QueueOutOfTurn and UI:CanQueue())) then
                 return "TurnEnded"
             end
-            local res = submitWithOvercharge(actId, info, mana, {
-                User = "Player",
-                SelectionType = "Action",
-                Selection = actId,
-                Target = enemy.Order,
-            })
-            if res then
-                return res
+            local candidateParts = getEnemyCandidateParts(enemy.Model)
+            for _, partEntry in ipairs(candidateParts) do
+                local payload = {
+                    User = "Player",
+                    SelectionType = "Action",
+                    Selection = actId,
+                    Target = enemy.Order,
+                }
+                if type(partEntry) == "string" and partEntry ~= "" and partEntry ~= "Body" then
+                    payload.Part = partEntry
+                end
+                local res = submitWithOvercharge(actId, info, mana, payload)
+                if res then
+                    return res
+                end
             end
         end
 
@@ -2310,6 +2364,35 @@ local function runDungeon()
             totalEnemyHp = totalEnemyHp + e.EffHp
         end
 
+        -- 0. Gloomhang / Thornseer "The Eye Opens" Counter: Guarding keeps hero Unseen (avoids "Spotted"!)
+        if isMyTurn and isGloomhangEyeOpening() then
+            local isDrowning = char:GetAttribute("Drowning") == true
+            local isChained = char:GetAttribute("Chained") ~= nil
+            local okRest, guardRest = pcall(UI.GuardRest, UI)
+            if not isDrowning and not isChained and ((okRest and guardRest or 0) < 2) then
+                setStatus("Combat: Guarding Eye ('Spotted' Counter)!")
+                local okG, gRes = pcall(UI.SubmitSelection, UI, {
+                    User = "Player",
+                    SelectionType = "Guard",
+                })
+                if okG and gRes then
+                    turnStartTime = nil
+                    return Config.LoopInterval
+                end
+            end
+        end
+
+        -- 0b. Auto-Arm Ranger Quiver Special Arrow & Ready OathSeal Rite
+        if tryAutoArmQuiverAndOath(char, isMyTurn, isSubUnit) then
+            turnStartTime = nil
+            return Config.LoopInterval
+        end
+
+        local riddleTargetOrder, isRiddleActive = getRiddlePlateTargetOrder()
+        if isRiddleActive and riddleTargetOrder ~= nil then
+            setStatus("RiddlePlate: Striking Sister #" .. tostring(riddleTargetOrder))
+        end
+
         -- 1. Ready Gear Skills (player unit only)
         if isMyTurn and not isSubUnit and Config.UseGearSkills then
             local okGear, gearList = pcall(UI.GearSkills, UI)
@@ -2344,6 +2427,7 @@ local function runDungeon()
         local usableById = {}
         local reviveBucket = {}
         local healBucket = {}
+        local shieldBucket = {}
         local attackBucket = {}
         local buffBucket = {}
 
@@ -2458,7 +2542,15 @@ local function runDungeon()
                             desc.Score = (mana < 18) and 135 or 95
                             table.insert(attackBucket, desc)
                         else
-                            if not info.AllyTarget or #livingAllies > 0 then
+                            local vals = info.Values or {}
+                            local isDefensiveShield = (info.AbsorbBase ~= nil)
+                                or (vals.Absorb ~= nil)
+                                or (vals.Cut ~= nil)
+                                or (vals.Counter ~= nil)
+                            if isDefensiveShield and (info.SelfCast or info.AllTargets) then
+                                desc.Score = 90 + (tonumber(info.AbsorbBase) or 8) * 3 + (info.Cooldown or 0) * 4
+                                table.insert(shieldBucket, desc)
+                            elseif not info.AllyTarget or #livingAllies > 0 then
                                 desc.Score = 30 + (info.AbsorbBase or 0) * 2 + (info.Cooldown or 0) * 4 + (info.ManaCost or 0) * 0.2
                                 table.insert(buffBucket, desc)
                             end
@@ -2471,6 +2563,7 @@ local function runDungeon()
         local function sortByScoreDesc(a, b) return a.Score > b.Score end
         table.sort(reviveBucket, sortByScoreDesc)
         table.sort(healBucket, sortByScoreDesc)
+        table.sort(shieldBucket, sortByScoreDesc)
         table.sort(attackBucket, sortByScoreDesc)
         table.sort(buffBucket, sortByScoreDesc)
 
@@ -2492,6 +2585,11 @@ local function runDungeon()
                         return potRes
                     end
                 end
+            end
+            for _, sk in ipairs(shieldBucket) do
+                setStatus("Combat: Shield/Counter -> " .. sk.Name)
+                local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                if res then return res end
             end
             return nil
         end
@@ -2693,6 +2791,111 @@ local function runDungeon()
         return false
     end
 
+    local function pickOptimalSceneMinigameChoice(choices)
+        if not Config.AutoMinigame or #choices == 0 then
+            return nil, nil
+        end
+
+        local evScene = UI.EventScene
+
+        -- 1. ShellGame 3D Cup-Shuffle Tracker (Reads live Shell.Pea, Shell.At, and Shell.Palmed!)
+        if evScene and type(evScene.Shell) == "table" then
+            local shell = evScene.Shell
+            -- Check if we are on the cup-picking node ("left cup", "middle cup", "right cup")
+            local cupSlotMap = {}
+            for _, ch in ipairs(choices) do
+                if ch.Text:find("left cup", 1, true) then
+                    cupSlotMap[1] = ch.Index
+                elseif ch.Text:find("middle cup", 1, true) then
+                    cupSlotMap[2] = ch.Index
+                elseif ch.Text:find("right cup", 1, true) then
+                    cupSlotMap[3] = ch.Index
+                end
+            end
+            if next(cupSlotMap) ~= nil then
+                local peaCup = shell.Pea
+                local winningSlot = (peaCup and type(shell.At) == "table" and shell.At[peaCup]) or 2
+                local targetChoice = cupSlotMap[winningSlot] or choices[1].Index
+                return targetChoice, "ShellGame: Pea at Slot #" .. tostring(winningSlot)
+            end
+
+            -- Round 1 win -> ALWAYS "take the winnings" (Round 2 "double or nothing" is Rigged/Palmed!)
+            for _, ch in ipairs(choices) do
+                if ch.Text:find("take the winnings", 1, true) or ch.Text:find("leave while you're ahead", 1, true) then
+                    return ch.Index, "ShellGame: Banking Winnings"
+                end
+            end
+
+            -- Initial bet if player has >= 20 gold; otherwise or if cheated, kick the crate for 70-100g!
+            local gold = getPlayerGold()
+            for _, ch in ipairs(choices) do
+                if ch.Text:find("bet 20 gold", 1, true) and (gold == nil or gold >= 20) then
+                    return ch.Index, "ShellGame: Betting 20g"
+                end
+            end
+            for _, ch in ipairs(choices) do
+                if ch.Text:find("kick the crate", 1, true) or ch.Text:find("fight for the purse", 1, true) then
+                    return ch.Index, "ShellGame: Flipping Crate"
+                end
+            end
+        end
+
+        -- 2. RiddlingRaven 3D Event Auto-Solver (Answers all 3 riddles -> Claims Hoard!)
+        if (evScene and type(evScene.Raven) == "table") or UI.VoteMode == "Scene" or UI.VoteMode == "Event" then
+            -- Gather active scene/event prompt dialogue text
+            local promptBuilder = {}
+            if evScene and evScene.Frame then
+                for _, desc in ipairs(evScene.Frame:GetDescendants()) do
+                    if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" then
+                        table.insert(promptBuilder, desc.Text)
+                    end
+                end
+            end
+            if UI.MainUI and UI.MainUI:FindFirstChild("UI") and UI.MainUI.UI:FindFirstChild("Voting") then
+                local evStage = UI.MainUI.UI.Voting.Stage:FindFirstChild("Event")
+                if evStage and evStage.Visible then
+                    for _, desc in ipairs(evStage:GetDescendants()) do
+                        if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" then
+                            table.insert(promptBuilder, desc.Text)
+                        end
+                    end
+                end
+            end
+            local expectedAns = solveRiddleAnswerFromText(table.concat(promptBuilder, " "))
+            if expectedAns then
+                for _, ch in ipairs(choices) do
+                    local optNorm = normalizeRiddleKey(ch.Text)
+                    if optNorm == expectedAns or optNorm:find(expectedAns, 1, true) or expectedAns:find(optNorm, 1, true) then
+                        return ch.Index, "Riddle Solved: Option #" .. tostring(ch.Index)
+                    end
+                end
+            end
+
+            -- Advance through all 3 Raven riddles to claim the full Hoard!
+            for _, ch in ipairs(choices) do
+                if ch.Text:find("claim the hoard", 1, true)
+                    or ch.Text:find("hear the first riddle", 1, true)
+                    or ch.Text:find("hear the second riddle", 1, true)
+                    or ch.Text:find("hear the last riddle", 1, true)
+                then
+                    return ch.Index, "Raven: Advancing Hoard"
+                end
+            end
+        end
+
+        -- 3. TrollBridge Safe Sneak (unless AutoSummonBoss wants to fight the Bridge Troll when healthy)
+        for _, ch in ipairs(choices) do
+            if ch.Text:find("sneak across", 1, true) or ch.Text:find("keep low", 1, true) then
+                local hpRatio = getUnitVitals()
+                if not (Config.AutoSummonBoss and hpRatio >= Config.AvoidBossThreshold) then
+                    return ch.Index, "TrollBridge: Sneaking Across"
+                end
+            end
+        end
+
+        return nil, nil
+    end
+
     local function handleEvent()
         local choices = collectEventChoices()
         local hasBossDialogue = false
@@ -2723,33 +2926,40 @@ local function runDungeon()
             lastVoteAt = os.clock()
             local hpRatio = getUnitVitals()
             local chosenIdx = 1
+            local customReason = nil
 
             if #choices > 0 then
                 chosenIdx = choices[1].Index
-                local pickedBossOpt = false
+                local smartIdx, smartStatus = pickOptimalSceneMinigameChoice(choices)
+                if smartIdx ~= nil then
+                    chosenIdx = smartIdx
+                    customReason = smartStatus
+                else
+                    local pickedBossOpt = false
 
-                -- Prefer Boss summon / challenge / intro options when healthy and AutoSummonBoss is ON
-                if Config.AutoSummonBoss and hpRatio >= 0.45 then
-                    for _, ch in ipairs(choices) do
-                        if isBossSummonEventText(ch.Text) then
-                            chosenIdx = ch.Index
-                            pickedBossOpt = true
-                            break
+                    -- Prefer Boss summon / challenge / intro options when healthy and AutoSummonBoss is ON
+                    if Config.AutoSummonBoss and hpRatio >= 0.45 then
+                        for _, ch in ipairs(choices) do
+                            if isBossSummonEventText(ch.Text) then
+                                chosenIdx = ch.Index
+                                pickedBossOpt = true
+                                break
+                            end
                         end
                     end
-                end
 
-                if not pickedBossOpt and hpRatio < 0.45 then
-                    for _, ch in ipairs(choices) do
-                        if not isDangerousEventText(ch.Text) and not isBossSummonEventText(ch.Text) then
-                            chosenIdx = ch.Index
-                            break
+                    if not pickedBossOpt and hpRatio < 0.45 then
+                        for _, ch in ipairs(choices) do
+                            if not isDangerousEventText(ch.Text) and not isBossSummonEventText(ch.Text) then
+                                chosenIdx = ch.Index
+                                break
+                            end
                         end
                     end
                 end
             end
 
-            setStatus("Event: Selecting Option #" .. tostring(chosenIdx))
+            setStatus(customReason or ("Event: Selecting Option #" .. tostring(chosenIdx)))
             pcall(function()
                 PlayerRequest:FireServer("SetVote", chosenIdx)
             end)
@@ -2874,27 +3084,53 @@ local function runDungeon()
 
                 if board and part and boardMode == "Offer" then
                     pcall(InventoryHandler.Close, InventoryHandler)
-                    setStatus("Camp: Tweening to BountyBoard...")
-                    tweenToPosition(
-                        part.Position + Vector3.new(0, 2.5, 0),
-                        Config.GatherWalkTimeout,
-                        board,
-                        { Camp = true }
-                    )
 
-                    if Running and Config.Enabled and ClientHandler.State == "Camp" and board.Parent then
-                        pcall(UI.Bounty.OpenBoard, UI.Bounty, board)
-                        task.wait(0.28)
+                    if Config.InstantRemotePrompts then
+                        setStatus("Camp: Accepting Bounty (Instant Remote)...")
+                        -- Make all BountyBoard prompts instant & distance-free, then fire remote + board UI
+                        for _, desc in ipairs(board:GetDescendants()) do
+                            if desc:IsA("ProximityPrompt") then
+                                pcall(function()
+                                    desc.HoldDuration = 0
+                                    desc.Enabled = true
+                                    desc.RequiresLineOfSight = false
+                                    desc.MaxActivationDistance = math.max(tonumber(desc.MaxActivationDistance) or 10, 9999)
+                                end)
+                                pcall(desc.InputHoldBegin, desc)
+                                task.wait()
+                                pcall(desc.InputHoldEnd, desc)
+                                callWithIdentity(EXECUTOR_IDENTITY, function()
+                                    if type(fireproximityprompt) == "function" then
+                                        pcall(fireproximityprompt, desc)
+                                    end
+                                end)
+                            end
+                        end
+
                         for slotIdx = 1, 3 do
-                            local okCan, canPick = pcall(UI.Bounty.CanChoose, UI.Bounty, slotIdx)
-                            if okCan and canPick then
-                                setStatus("Camp: Accepting Bounty #" .. tostring(slotIdx))
-                                pcall(UI.Bounty.Choose, UI.Bounty, slotIdx)
-                                task.wait(0.35)
+                            local okRem, remRes = pcall(function()
+                                return InteractRequest:InvokeServer("Interact", board, slotIdx)
+                            end)
+                            if okRem and remRes then
+                                task.wait(0.25)
                                 break
                             end
                         end
-                        pcall(UI.Bounty.CloseBoard, UI.Bounty)
+
+                        if GameFolder:GetAttribute("BountyId") == nil and ClientHandler.State == "Camp" and board.Parent then
+                            pcall(UI.Bounty.OpenBoard, UI.Bounty, board)
+                            task.wait(0.20)
+                            for slotIdx = 1, 3 do
+                                local okCan, canPick = pcall(UI.Bounty.CanChoose, UI.Bounty, slotIdx)
+                                if okCan and canPick then
+                                    setStatus("Camp: Accepting Bounty #" .. tostring(slotIdx))
+                                    pcall(UI.Bounty.Choose, UI.Bounty, slotIdx)
+                                    task.wait(0.25)
+                                    break
+                                end
+                            end
+                            pcall(UI.Bounty.CloseBoard, UI.Bounty)
+                        end
                     end
                 end
             end
@@ -3195,7 +3431,7 @@ local function runDungeon()
     end
 
     -- ========================================================================
-    -- 6. TWEEN GATHER, BOSS DOOR/SUMMON TRIGGER & RUN/LEVER PHASE HANDLER
+    -- 6. REMOTE-FIRST GATHER, AUTO-MINIGAME SOLVER & BOSS DOOR/SUMMON TRIGGER
     -- ========================================================================
     local GATHER_NODE_NAMES = {
         Forage = true,
@@ -3206,8 +3442,19 @@ local function runDungeon()
         Sleeper = true,
         Key = true,
     }
+    local NON_BOSS_GATHER_OBJECTS = {
+        Forage = true,
+        Vein = true,
+        GatherNode = true,
+        Secret = true,
+        RingSkeleton = true,
+        Sleeper = true,
+        Feat = true,
+        BountyBoard = true,
+        CampStation = true,
+    }
     local BLOCKED_NODE_ATTRS = {
-        "Disabled", "Hidden", "Dormant", "Depleted", "Taken", "Woken", "Looted", "Activated", "Pulled", "Used"
+        "Disabled", "Hidden", "Dormant", "Depleted", "Taken", "Woken", "Looted", "Activated", "Pulled", "Used", "FeatDone", "FeatBusy", "Done", "Sealed", "Broken"
     }
     local BOSS_TRIGGER_KEYWORDS = {
         "door", "gate", "bell", "altar", "shrine", "lever", "summon", "boss",
@@ -3215,6 +3462,14 @@ local function runDungeon()
         "winch", "gong", "pedestal", "reliquary", "pit", "nave", "spire", "throne",
         "knock", "roadhouse", "well", "ember", "brazier", "cauldron", "open", "enter",
     }
+
+    local lastWrestleTapAt = 0
+    local lastStealthCrouchAt = 0
+    local lastMaskToggleAt = 0
+
+    local function getPromptCooldown()
+        return math.clamp(tonumber(Config.PromptCooldown) or 0.45, 0.15, 5.0)
+    end
 
     local function matchesBossTriggerKeyword(str)
         if type(str) ~= "string" or str == "" then
@@ -3239,35 +3494,15 @@ local function runDungeon()
         return false
     end
 
-    local function isInteractableUsable(model)
-        if not (model and model.Parent) then
-            return false
-        end
-        local part = model:FindFirstChild("InteractionPart")
-        if not part then
-            return false
-        end
-        if hasBlockedNodeAttr(model) then
-            return false
-        end
-        if InteractableHandler and InteractableHandler.Interactables then
-            local obj = InteractableHandler.Interactables[model]
-            if obj and obj.Busy then
-                return false
-            end
-        end
-        return true
-    end
-
-    local function canAttemptTrigger(inst)
+    local function canAttemptTrigger(inst, maxTries)
         local rec = triggerAttempts[inst]
         if not rec then
             return true
         end
-        if rec.count >= 5 then
+        if rec.count >= (maxTries or 4) then
             return false
         end
-        return (os.clock() - rec.lastAt) >= 3.0
+        return (os.clock() - rec.lastAt) >= getPromptCooldown()
     end
 
     local function markTriggerAttempt(inst)
@@ -3280,81 +3515,282 @@ local function runDungeon()
         end
     end
 
-    local function triggerProximityPromptSafe(prompt)
-        if not (prompt and prompt.Parent and prompt.Enabled) then
+    local function isInteractableUsable(model, maxTries)
+        if not (model and model.Parent) then
             return false
         end
-        -- 1. Try executor fireproximityprompt at EXECUTOR_IDENTITY
-        callWithIdentity(EXECUTOR_IDENTITY, function()
-            if type(fireproximityprompt) == "function" then
-                fireproximityprompt(prompt)
+        local part = model:FindFirstChild("InteractionPart")
+        if not part then
+            return false
+        end
+        if hasBlockedNodeAttr(model) then
+            return false
+        end
+        if not canAttemptTrigger(model, maxTries or 3) then
+            return false
+        end
+        if InteractableHandler and InteractableHandler.Interactables then
+            local obj = InteractableHandler.Interactables[model]
+            if obj and obj.Busy then
+                return false
             end
-        end)
-        task.wait(0.12)
-        -- 2. Fallback / supplement: native InputHoldBegin -> HoldDuration -> InputHoldEnd
-        if prompt.Parent and prompt.Enabled then
-            local holdSec = math.clamp((tonumber(prompt.HoldDuration) or 0.5) + 0.15, 0.15, 2.5)
-            pcall(prompt.InputHoldBegin, prompt)
-            task.wait(holdSec)
-            pcall(prompt.InputHoldEnd, prompt)
         end
         return true
     end
 
-    local function tweenToAndInteract(model, timeoutSec, allowedStates)
-        local part = model and model:FindFirstChild("InteractionPart")
-        if not (model and model.Parent and part) then
+    -- Instant & Distance-Free ProximityPrompt Trigger (No Distance Check, HoldDuration = 0, No Tween!)
+    local function fireInstantProximityPrompt(prompt)
+        if not (prompt and prompt.Parent) then
+            return false
+        end
+        pcall(function()
+            prompt.HoldDuration = 0
+            prompt.Enabled = true
+            prompt.RequiresLineOfSight = false
+            prompt.MaxActivationDistance = math.max(tonumber(prompt.MaxActivationDistance) or 10, 9999)
+        end)
+        pcall(prompt.InputHoldBegin, prompt)
+        task.wait()
+        pcall(prompt.InputHoldEnd, prompt)
+        callWithIdentity(EXECUTOR_IDENTITY, function()
+            if type(fireproximityprompt) == "function" then
+                pcall(fireproximityprompt, prompt)
+            end
+        end)
+        return true
+    end
+
+    -- Direct Instant Prompt + Remote Interaction (Zero Movement / Zero Distance Gating!)
+    local function triggerModelAndPromptsInstant(model, explicitPrompt)
+        if not Config.InstantRemotePrompts then
             return false
         end
 
-        local targetPos = part.Position + Vector3.new(0, 2.5, 0)
-        tweenToPosition(targetPos, timeoutSec or Config.GatherWalkTimeout, model, allowedStates)
+        local firedAny = false
+        local ihObj = model and InteractableHandler and InteractableHandler.Interactables and InteractableHandler.Interactables[model]
 
-        if UI.Gather and UI.Gather.StrikeVein then
-            return true
-        end
-        if not (Running and Config.Enabled and model.Parent and isMovementStateValid(allowedStates)) then
-            return false
+        -- 1. Safe Lure-Cut on Forage traps first (prevents getting lunged!)
+        if model and model.Parent and model.Name == "Forage" and ihObj and (ihObj.CutPrompt ~= nil or ihObj.LureLoop ~= nil) then
+            if ihObj.CutPrompt then
+                fireInstantProximityPrompt(ihObj.CutPrompt)
+            end
+            local okCut, cutRes = pcall(function()
+                return InteractRequest:InvokeServer("Interact", model, "Cut")
+            end)
+            if okCut and cutRes then
+                return true
+            end
         end
 
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        local maxRange = (model:GetAttribute("InteractionRange") or 10) + 4
-        if hrp and (hrp.Position - part.Position).Magnitude <= maxRange then
+        -- 2. Collect & instant-fire every ProximityPrompt associated with target (no distance check!)
+        local promptsToFire = {}
+        local seenPrompts = {}
+        local function addPrompt(p)
+            if p and typeof(p) == "Instance" and p:IsA("ProximityPrompt") and p.Parent and not seenPrompts[p] then
+                seenPrompts[p] = true
+                table.insert(promptsToFire, p)
+            end
+        end
+
+        addPrompt(explicitPrompt)
+        if ihObj and ihObj.Prompt then
+            addPrompt(ihObj.Prompt)
+        end
+        if model and model.Parent then
+            for _, desc in ipairs(model:GetDescendants()) do
+                if desc:IsA("ProximityPrompt") and (ihObj == nil or desc ~= ihObj.CutPrompt) then
+                    addPrompt(desc)
+                end
+            end
+        end
+
+        for _, p in ipairs(promptsToFire) do
+            if fireInstantProximityPrompt(p) then
+                firedAny = true
+            end
+        end
+
+        -- 3. Direct InteractRequest:InvokeServer("Interact", model) + InteractableHandler hook
+        if model and model.Parent and model:FindFirstChild("InteractionPart") then
             local okInv, invRes = pcall(function()
                 return InteractRequest:InvokeServer("Interact", model)
             end)
-            if okInv and invRes and InteractableHandler and InteractableHandler.Interactables then
-                local obj = InteractableHandler.Interactables[model]
-                if obj and type(obj.Interact) == "function" then
-                    pcall(obj.Interact, obj)
+            if okInv and invRes then
+                if ihObj and type(ihObj.Interact) == "function" then
+                    pcall(ihObj.Interact, ihObj)
                 end
+                return true
             end
-            local prompt = model:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if prompt and prompt.Enabled then
-                triggerProximityPromptSafe(prompt)
-            end
-            return okInv and invRes or false
         end
-        return false
+
+        return firedAny
     end
 
-    -- Scans Interactables, Interactions, Map, and workspace for Boss Doors/Bells/Altars/Levers/Prompts
-    local function findBossOrObjectiveTarget(hrp, inRunPhase)
+    -- Solves Mining Vein Timing, Feat Lift Bar/Band, Feat Arm-Wrestle Dial,
+    -- TitheHold Silence/Verse Mask Management, GoblinCharge ("Spotted" Gate Trigger), and Stealth Crouch!
+    local function solveActiveMinigames()
+        if not Config.AutoMinigame then
+            return false, nil
+        end
+
+        -- A. Mining Vein Timing Minigame (0.02s precision)
+        local gatherUI = UI.Gather
+        if gatherUI and gatherUI.StrikeVein then
+            local now = os.clock()
+            local lockUntil = gatherUI.LockUntil or 0
+            local cycle = gatherUI.Cycle or 0
+            local strike = GatherData.Strike
+            if now >= lockUntil and math.abs((now - cycle) - strike.Approach) <= strike.Window then
+                setStatus("Minigame: Perfect Vein Strike!")
+                pcall(gatherUI.OnStrikeInput, gatherUI)
+            else
+                setStatus("Minigame: Timing Vein...")
+            end
+            return true, 0.02
+        end
+
+        -- B. Feat Bar / Band ("Lift") & Dial Red-Zone ("Wrestle") Minigames
+        if InteractableHandler and type(InteractableHandler.Interactables) == "table" then
+            for _, obj in pairs(InteractableHandler.Interactables) do
+                if type(obj) == "table" and obj.Name == "Feat" and type(obj.Game) == "table" and not obj.Game.Over then
+                    local g = obj.Game
+                    local info = g.Info or {}
+                    if g.Kind == "Lift" then
+                        -- PD-track moving band center so Needle stays inside Band until Grip == 1
+                        local predicted = (tonumber(g.Needle) or 0) + ((tonumber(g.Velocity) or 0) * 0.11)
+                        local bandCenter = tonumber(g.Band) or 0.5
+                        g.Held = (predicted < bandCenter)
+                        setStatus(string.format("Minigame (Lift Bar): %d%%", math.round((tonumber(g.Grip) or 0) * 100)))
+                        return true, 0.02
+                    elseif g.Kind == "Wrestle" then
+                        local zoneAt = tonumber(g.ZoneAt)
+                        local halfWindow = ((tonumber(info.Zone) or 28) * 0.45) + ((tonumber(info.Slack) or 4) * 0.5)
+                        local now = os.clock()
+                        if zoneAt ~= nil and math.abs(zoneAt) <= halfWindow and (now - lastWrestleTapAt) >= 0.14 then
+                            lastWrestleTapAt = now
+                            setStatus(string.format("Minigame (Wrestle Dial): %d%%", math.round((tonumber(g.Tug) or 0.5) * 100)))
+                            callWithIdentity(EXECUTOR_IDENTITY, function()
+                                if VirtualInputManager then
+                                    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+                                    task.wait(0.02)
+                                    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+                                end
+                            end)
+                        end
+                        return true, 0.02
+                    end
+                end
+            end
+        end
+
+        if ClientHandler.State == "Gather" then
+            local char = LocalPlayer.Character
+            local gatherKind = GameFolder:GetAttribute("GatherKind")
+            local kindInfo = gatherKind and GatherData.For and GatherData.For(gatherKind)
+
+            -- C. TitheHold Chant/Silence Bone Mask Manager (4x Silence noise protection + Verse recharge!)
+            if gatherKind == "TitheHold"
+                and GameFolder:GetAttribute("TitheChant") ~= nil
+                and not GameFolder:GetAttribute("TitheFight")
+                and LocalPlayer:GetAttribute("TitheMask") ~= nil
+                and (os.clock() - lastMaskToggleAt) >= 0.85
+            then
+                local phase = GameFolder:GetAttribute("TitheChant") or "Verse"
+                local maskOn = (char and char:GetAttribute("TitheMaskOn") == true)
+                local meter = tonumber(LocalPlayer:GetAttribute("TitheMaskMeter")) or 1
+                local wantMask = false
+                if phase == "Silence" then
+                    wantMask = (meter > 0.05) and (maskOn or meter >= 0.16)
+                else
+                    -- During "Verse", keep mask on if plenty of charge, or take off < 38% to recharge for next Silence!
+                    wantMask = maskOn and (meter >= 0.38) or (not maskOn and meter >= 0.72)
+                end
+                if wantMask ~= maskOn and (wantMask == false or meter >= 0.16) then
+                    lastMaskToggleAt = os.clock()
+                    setStatus(wantMask and "TitheHold: Wearing Mask (Silence)!" or "TitheHold: Resting Mask (Verse)...")
+                    pcall(function()
+                        PlayerRequest:FireServer("ToggleMask")
+                    end)
+                end
+            end
+
+            -- D. Auto Stealth Crouch across all Stealth / Detection Lairs (halves sight & noise!)
+            local isStealthLair = (gatherKind == "GoblinCharge")
+                or (gatherKind == "TitheHold")
+                or (gatherKind == "Hedgewood")
+                or (gatherKind == "PaleHedge")
+                or (gatherKind == "TrollCrossing")
+                or (kindInfo and kindInfo.Stealth ~= nil)
+            if ((char and char:GetAttribute("CanCrouch") == true) or isStealthLair)
+                and (os.clock() - lastStealthCrouchAt) >= 2.5
+            then
+                lastStealthCrouchAt = os.clock()
+                pcall(function()
+                    PlayerRequest:FireServer("SetCrouch", true)
+                end)
+            end
+
+            -- E. CovensCave SecretWall Instant Prompt Support (when allowed & unbroken)
+            if Config.InstantRemotePrompts then
+                local intFolder = workspace:FindFirstChild("Interactables")
+                local secretWall = intFolder and intFolder:FindFirstChild("SecretWall")
+                local wallPrompt = secretWall and secretWall:FindFirstChild("WallPrompt")
+                if wallPrompt and wallPrompt:GetAttribute("Broken") ~= true and canAttemptTrigger(wallPrompt, 3) then
+                    local allowedStr = tostring(wallPrompt:GetAttribute("Allowed") or "")
+                    if table.find(string.split(allowedStr, ","), tostring(LocalPlayer.UserId)) ~= nil then
+                        markTriggerAttempt(wallPrompt)
+                        setStatus("CovensCave: Breaking SecretWall (Instant)!")
+                        fireInstantProximityPrompt(wallPrompt)
+                        return true, getPromptCooldown()
+                    end
+                end
+            end
+
+            -- F. GoblinCharge ("Unseen -> Spotted -> Horns" Bar): Fire Fort Gate / Prompts Remotely (Zero Tween!)
+            if gatherKind == "GoblinCharge" and GameFolder:GetAttribute("GatherActive") ~= false and Config.InstantRemotePrompts then
+                local intFolder = workspace:FindFirstChild("Interactables")
+                if intFolder then
+                    for _, m in ipairs(intFolder:GetChildren()) do
+                        if (m.Name == "CaveMouth" or matchesBossTriggerKeyword(m.Name)) and canAttemptTrigger(m, 4) then
+                            markTriggerAttempt(m)
+                            local stageIdx = GameFolder:GetAttribute("GatherStage") or 1
+                            local stageLabel = (stageIdx >= 3 and "Horns") or (stageIdx == 2 and "Spotted") or "Unseen"
+                            setStatus("GoblinCharge (" .. stageLabel .. "): Firing Gate Prompt!")
+                            triggerModelAndPromptsInstant(m, nil)
+                            return true, getPromptCooldown()
+                        end
+                    end
+                end
+            end
+        end
+
+        return false, nil
+    end
+
+    -- Scans Interactables, Interactions, Map, and workspace for Boss Doors/Bells/Altars/Levers/Prompts (NO DISTANCE CHECK!)
+    local function findBossOrObjectiveTarget(inRunPhase)
         local candidates = {}
         local seen = {}
         local isBossArena = (GameFolder:GetAttribute("BossFight") == true)
 
-        -- Direct ProximityPrompt handler (handles BasePart-hosted prompts like Workspace.Map.Waystation.KnockPrompt)
         local function considerPrompt(prompt, requireBossKeyword)
-            if not (prompt and prompt.Parent and prompt.Enabled and not seen[prompt]) then
+            if not (prompt and prompt.Parent and not seen[prompt]) then
                 return
             end
             if LocalPlayer.Character and prompt:IsDescendantOf(LocalPlayer.Character) then
                 return
             end
-            if not canAttemptTrigger(prompt) then
+            if not canAttemptTrigger(prompt, 4) then
                 return
+            end
+
+            -- Never treat standard gather loot nodes (Forage/Vein/etc.) as Boss Triggers!
+            local intFolder = workspace:FindFirstChild("Interactables")
+            if not inRunPhase and intFolder and prompt:IsDescendantOf(intFolder) then
+                local topModel = prompt:FindFirstAncestorOfClass("Model")
+                if topModel and (NON_BOSS_GATHER_OBJECTS[topModel.Name] or (topModel.Name == "CaveMouth" and topModel:GetAttribute("Exit") ~= "Gate")) then
+                    return
+                end
             end
 
             local part = nil
@@ -3365,7 +3801,7 @@ local function runDungeon()
             else
                 part = prompt:FindFirstAncestorWhichIsA("BasePart")
             end
-            if not part or hasBlockedNodeAttr(part) then
+            if part and hasBlockedNodeAttr(part) then
                 return
             end
 
@@ -3376,24 +3812,28 @@ local function runDungeon()
 
             local promptLabel = (prompt.ObjectText ~= "" and (prompt.ActionText .. " " .. prompt.ObjectText))
                 or (prompt.ActionText ~= "" and prompt.ActionText)
-                or part.Name
+                or (part and part.Name)
+                or prompt.Name
 
             if requireBossKeyword and not isBossArena then
-                local combinedTxt = tostring(prompt.ActionText) .. " " .. tostring(prompt.ObjectText) .. " " .. tostring(part.Name) .. " " .. tostring(prompt.Name)
+                local combinedTxt = tostring(prompt.ActionText) .. " " .. tostring(prompt.ObjectText) .. " " .. tostring(part and part.Name or "") .. " " .. tostring(prompt.Name)
                 if not matchesBossTriggerKeyword(combinedTxt) then
                     return
                 end
             end
 
+            local ownerModel = prompt:FindFirstAncestorOfClass("Model")
+            if ownerModel == workspace or ownerModel == LocalPlayer.Character or (ownerModel and ownerModel.Name == "Map") then
+                ownerModel = nil
+            end
+
             seen[prompt] = true
             table.insert(candidates, {
                 Key = prompt,
-                Watch = part,
-                Model = part:IsA("Model") and part or nil,
-                Part = part,
+                Model = ownerModel,
                 Prompt = prompt,
                 Label = promptLabel,
-                Dist = (hrp.Position - part.Position).Magnitude,
+                Priority = (prompt.Enabled and 1 or 2),
             })
         end
 
@@ -3404,18 +3844,18 @@ local function runDungeon()
             if m.Name == "BountyBoard" or m.Name == "CampStation" then
                 return
             end
+            if not inRunPhase and NON_BOSS_GATHER_OBJECTS[m.Name] then
+                return
+            end
             if m.Name == "CaveMouth" and m:GetAttribute("Exit") ~= "Gate" then
                 return
             end
-            if hasBlockedNodeAttr(m) or not canAttemptTrigger(m) then
+            if hasBlockedNodeAttr(m) or not canAttemptTrigger(m, 4) then
                 return
             end
 
             local part = m:FindFirstChild("InteractionPart")
             local prompt = m:FindFirstChildWhichIsA("ProximityPrompt", true)
-            if prompt and not prompt.Enabled then
-                prompt = nil
-            end
             if not part then
                 if prompt then
                     considerPrompt(prompt, requireBossKeyword)
@@ -3442,12 +3882,10 @@ local function runDungeon()
             end
             table.insert(candidates, {
                 Key = m,
-                Watch = m,
                 Model = m,
-                Part = part,
                 Prompt = prompt,
                 Label = m.Name,
-                Dist = (hrp.Position - part.Position).Magnitude,
+                Priority = (m:GetAttribute("Exit") == "Gate" and 0 or 1),
             })
         end
 
@@ -3468,7 +3906,7 @@ local function runDungeon()
         local mapFolder = workspace:FindFirstChild("Map")
         if mapFolder then
             for _, inst in ipairs(mapFolder:GetDescendants()) do
-                if inst:IsA("ProximityPrompt") and inst.Enabled then
+                if inst:IsA("ProximityPrompt") then
                     considerPrompt(inst, not inRunPhase)
                 elseif inst.Name == "InteractionPart" and inst.Parent then
                     considerModel(inst.Parent, not inRunPhase)
@@ -3481,106 +3919,51 @@ local function runDungeon()
                 considerModel(m, not inRunPhase)
             elseif m:IsA("BasePart") then
                 local p = m:FindFirstChildWhichIsA("ProximityPrompt", true)
-                if p and p.Enabled then
+                if p then
                     considerPrompt(p, not inRunPhase)
                 end
             end
         end
 
         table.sort(candidates, function(a, b)
-            return a.Dist < b.Dist
+            return a.Priority < b.Priority
         end)
         return candidates[1]
     end
 
+    -- Direct Instant Boss Door / Summon / Run-Phase Objective Trigger (ZERO TWEENING / ZERO DISTANCE CHECK!)
     local function tryTriggerBossOrObjective(inRunPhase)
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not hrp then return false end
+        if not Config.InstantRemotePrompts then
+            return false
+        end
 
-        local entry = findBossOrObjectiveTarget(hrp, inRunPhase)
+        local entry = findBossOrObjectiveTarget(inRunPhase)
         if not entry then
             return false
         end
 
         markTriggerAttempt(entry.Key)
-        local prefix = inRunPhase and "RunPhase: Tweening to " or "Boss Trigger: "
+        local prefix = inRunPhase and "RunPhase (Instant): " or "Boss Trigger (Instant): "
         setStatus(prefix .. tostring(entry.Label))
 
-        -- Stand slightly in front of door/trigger part within activation distance
-        local partPos = entry.Part.Position
-        local flatVec = Vector3.new(partPos.X - hrp.Position.X, 0, partPos.Z - hrp.Position.Z)
-        local standPos
-        if flatVec.Magnitude > 3.5 then
-            local stopOffset = flatVec.Unit * 3.0
-            local standY = math.clamp(hrp.Position.Y, partPos.Y - 3.5, partPos.Y + 2.5)
-            standPos = Vector3.new(partPos.X - stopOffset.X, standY, partPos.Z - stopOffset.Z)
-        else
-            standPos = Vector3.new(partPos.X, math.clamp(hrp.Position.Y, partPos.Y - 3.0, partPos.Y + 2.5), partPos.Z)
-        end
-
-        local allowed = { Game = true, Gather = true }
-        tweenToPosition(
-            standPos,
-            math.max(Config.GatherWalkTimeout, 7),
-            entry.Watch,
-            allowed
-        )
-
-        if not (Running and Config.Enabled and entry.Part.Parent) then
-            return false
-        end
-
-        hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local maxActDist = (entry.Prompt and (entry.Prompt.MaxActivationDistance + 4)) or 16
-        if hrp and (hrp.Position - entry.Part.Position).Magnitude <= maxActDist then
-            if entry.Model and entry.Model:FindFirstChild("InteractionPart") then
-                local okInv, invRes = pcall(function()
-                    return InteractRequest:InvokeServer("Interact", entry.Model)
-                end)
-                if okInv and invRes and InteractableHandler and InteractableHandler.Interactables then
-                    local obj = InteractableHandler.Interactables[entry.Model]
-                    if obj and type(obj.Interact) == "function" then
-                        pcall(obj.Interact, obj)
-                    end
-                end
-            end
-            local prompt = entry.Prompt or (entry.Watch and entry.Watch:FindFirstChildWhichIsA("ProximityPrompt", true))
-            if prompt and prompt.Enabled then
-                setStatus("Boss Trigger: Activating " .. tostring(entry.Label))
-                triggerProximityPromptSafe(prompt)
-            end
-            return true
-        end
-        return false
+        return triggerModelAndPromptsInstant(entry.Model, entry.Prompt)
     end
 
     local function handleGather(inRunPhaseOnly)
-        -- 1. Flawless Mining Minigame Priority (0.02s precision tick)
-        local gatherUI = UI.Gather
-        if gatherUI and gatherUI.StrikeVein then
-            local now = os.clock()
-            local lockUntil = gatherUI.LockUntil or 0
-            local cycle = gatherUI.Cycle or 0
-            local strike = GatherData.Strike
-            if now >= lockUntil and math.abs((now - cycle) - strike.Approach) <= strike.Window then
-                setStatus("Gather: Perfect Vein Strike!")
-                pcall(gatherUI.OnStrikeInput, gatherUI)
-            else
-                setStatus("Gather: Timing Vein...")
-            end
-            return 0.02
+        -- 1. Active Minigame Solver Priority (0.02s precision tick for Vein, Lift Bar, Wrestle Dial, Tithe, Stealth)
+        local solvedMini, miniWait = solveActiveMinigames()
+        if solvedMini then
+            return miniWait or 0.02
         end
 
         local folder = workspace:FindFirstChild("Interactables")
         local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
         -- Free-Roam Combat Run/Lever Phase (UI:InRunPhase())
         if inRunPhaseOnly then
             if Config.AutoSummonBoss or Config.AutoGather then
                 if tryTriggerBossOrObjective(true) then
-                    return 0.15
+                    return getPromptCooldown()
                 end
             end
             setStatus("Combat: Run Phase active")
@@ -3592,36 +3975,70 @@ local function runDungeon()
             return Config.LoopInterval
         end
 
-        local gatherStage = GameFolder:GetAttribute("GatherStage") or 1
+        if not Config.InstantRemotePrompts then
+            setStatus("Gather: InstantRemotePrompts OFF")
+            return Config.LoopInterval
+        end
 
-        -- 2. Loot Nodes (including Boss Gate Stealth Keys) while GatherStage < Config.FleeGatherAtStage
-        if Config.AutoGather and folder and hrp and gatherStage < Config.FleeGatherAtStage and GameFolder:GetAttribute("GatherActive") ~= false then
-            local nearestNode = nil
-            local nearestDist = math.huge
-
-            for _, model in ipairs(folder:GetChildren()) do
-                if GATHER_NODE_NAMES[model.Name] and isInteractableUsable(model) then
-                    local dist = (hrp.Position - model.InteractionPart.Position).Magnitude
-                    if dist < nearestDist then
-                        nearestDist = dist
-                        nearestNode = model
+        -- Direct Boss Door / Cutscene Prompt Priority when BossFight == true
+        if Config.AutoSummonBoss and GameFolder:GetAttribute("BossFight") == true then
+            local hasMapBossTrigger = false
+            local mapFolder = workspace:FindFirstChild("Map")
+            if mapFolder then
+                for _, inst in ipairs(mapFolder:GetDescendants()) do
+                    if inst:IsA("ProximityPrompt") and canAttemptTrigger(inst, 4) then
+                        hasMapBossTrigger = true
+                        break
                     end
                 end
             end
-
-            if nearestNode then
-                setStatus("Gather: Tweening to " .. nearestNode.Name)
-                tweenToAndInteract(nearestNode, Config.GatherWalkTimeout, { Gather = true })
-                return 0.15
+            if hasMapBossTrigger and tryTriggerBossOrObjective(false) then
+                return getPromptCooldown()
             end
         end
 
-        -- 3. Advance via Boss Gate (CaveMouth Exit=="Gate") when AutoSummonBoss is ON, or Flee via Exit CaveMouth
+        local gatherStage = GameFolder:GetAttribute("GatherStage") or 1
+
+        -- 2. Instant Distance-Free Loot & Feat Nodes (No Distance Check, No Tween, Ordered Plugs & Per-Node Cooldown!)
+        if Config.AutoGather and folder and gatherStage < Config.FleeGatherAtStage and GameFolder:GetAttribute("GatherActive") ~= false then
+            local nodeCandidates = {}
+            for _, model in ipairs(folder:GetChildren()) do
+                local isLootNode = GATHER_NODE_NAMES[model.Name] == true
+                local isFeatNode = (Config.AutoMinigame and model.Name == "Feat" and model:GetAttribute("FeatKind") ~= "Run")
+                if (isLootNode or isFeatNode) and isInteractableUsable(model, 2) then
+                    -- Respect puzzle Plug order (1 -> 2 -> 3) in Grotto if Order attribute exists
+                    local plugOrd = tonumber(model:GetAttribute("Order")) or 99
+                    local triesSoFar = (triggerAttempts[model] and triggerAttempts[model].count) or 0
+                    table.insert(nodeCandidates, {
+                        Model = model,
+                        Tries = triesSoFar,
+                        Order = plugOrd,
+                    })
+                end
+            end
+
+            table.sort(nodeCandidates, function(a, b)
+                if a.Tries ~= b.Tries then
+                    return a.Tries < b.Tries
+                end
+                return a.Order < b.Order
+            end)
+
+            local picked = nodeCandidates[1]
+            if picked then
+                markTriggerAttempt(picked.Model)
+                setStatus("Gather (Instant): " .. tostring(picked.Model.Name))
+                triggerModelAndPromptsInstant(picked.Model, nil)
+                return getPromptCooldown()
+            end
+        end
+
+        -- 3. Advance via Boss Gate (CaveMouth Exit=="Gate") when AutoSummonBoss is ON, or Exit CaveMouth (Zero Tween!)
         if folder then
             local gateMouth = nil
             local exitMouth = nil
             for _, m in ipairs(folder:GetChildren()) do
-                if m.Name == "CaveMouth" and isInteractableUsable(m) then
+                if m.Name == "CaveMouth" and m:FindFirstChild("InteractionPart") and not hasBlockedNodeAttr(m) then
                     if m:GetAttribute("Exit") == "Gate" then
                         gateMouth = gateMouth or m
                     else
@@ -3642,35 +4059,27 @@ local function runDungeon()
                 local isGate = (targetMouth:GetAttribute("Exit") == "Gate")
                 local expectedLeaving = isGate and "Gate" or true
                 local curLeaving = LocalPlayer:GetAttribute("GatherLeaving")
-                local part = targetMouth:FindFirstChild("InteractionPart")
 
-                -- CRITICAL: Do NOT re-interact if already holding GatherLeaving == expectedLeaving,
-                -- because CaveMouth toggles back to "Stay" / "Step Back" on second interaction!
+                -- Do NOT re-fire CaveMouth while GatherLeaving is already held (would toggle it OFF!)
                 if curLeaving == expectedLeaving then
-                    if hrp and part and (hrp.Position - part.Position).Magnitude > 10 then
-                        tweenToPosition(
-                            part.Position + Vector3.new(0, 2.5, 0),
-                            Config.GatherWalkTimeout,
-                            targetMouth,
-                            { Gather = true }
-                        )
-                    end
-                    setStatus(isGate and "Gather: Holding Boss Gate..." or "Gather: Holding Exit...")
+                    setStatus(isGate and "Gather: Holding Boss Gate (Instant)..." or "Gather: Holding Exit (Instant)...")
                     return 0.45
                 end
 
-                setStatus(isGate and "Gather: Entering Boss Gate..." or "Gather: Tweening to CaveMouth...")
-                if tweenToAndInteract(targetMouth, Config.GatherWalkTimeout, { Gather = true }) then
-                    return 0.65
+                if canAttemptTrigger(targetMouth, 5) then
+                    markTriggerAttempt(targetMouth)
+                    setStatus(isGate and "Gather: Firing Boss Gate (Instant)..." or "Gather: Firing Exit (Instant)...")
+                    if triggerModelAndPromptsInstant(targetMouth, nil) then
+                        return getPromptCooldown()
+                    end
                 end
             end
         end
 
-        -- 4. Boss Walk-Up / Cutscene Door / Altar Prompts in State == "Gather"
-        -- (e.g. Waystation Vane the Red KnockPrompt, WellCutscene, EmberCutscene)
+        -- 4. Any remaining Boss Door / Altar / Shrine Trigger in Gather
         if Config.AutoSummonBoss then
             if tryTriggerBossOrObjective(false) then
-                return 0.55
+                return getPromptCooldown()
             end
         end
 
