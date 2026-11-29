@@ -67,6 +67,7 @@ local DEFAULT_CONFIG = {
     InstantRemotePrompts = true,
     ClickToMoveFallback = true,
     AutoSprint = true,
+    AutoClassUpgrade = true,
     AutoCraftGear = true,
     AutoCraftConsumables = true,
     AutoEquipGear = true,
@@ -797,6 +798,14 @@ local function createUI()
         }, "CampHealThreshold")
 
         AdvRight:Toggle({
+            Name = "Auto Class Upgrade / Trials",
+            Default = Config.AutoClassUpgrade,
+            Callback = function(state)
+                Config.AutoClassUpgrade = state
+            end,
+        }, "AutoClassUpgrade")
+
+        AdvRight:Toggle({
             Name = "Auto Bounty Accept",
             Default = Config.AutoBountyAccept,
             Callback = function(state)
@@ -1053,8 +1062,9 @@ end
 local function runDungeon()
     local ClientHandler, InventoryHandler, InteractableHandler, RunSystem, CrouchSystem
     local UI
-    local ActionData, ItemsData, UpgradeData, GatherData
+    local ActionData, ItemsData, UpgradeData, GatherData, ClassData, WildsData
     local CampData, AwakenData, VendorsData, BountyData
+    local EncountersFolder
     local GameFolder, Remotes, PlayerRequest, RequestPlayer, InteractRequest
 
     -- Initialize all game modules under native game script identity (2)
@@ -1112,8 +1122,10 @@ local function runDungeon()
         AwakenData = safeRequireData("AwakenData")
         VendorsData = safeRequireData("VendorsData")
         BountyData = safeRequireData("BountyData")
-        safeRequireData("ClassData")
+        ClassData = safeRequireData("ClassData")
+        WildsData = safeRequireData("WildsData")
         safeRequireData("PassiveData")
+        EncountersFolder = DataFolder:FindFirstChild("Encounters")
 
         GameFolder = ReplicatedStorage:WaitForChild("GameFolder")
         Remotes = ReplicatedStorage:WaitForChild("Remotes")
@@ -1240,6 +1252,7 @@ local function runDungeon()
         AteMeal = false,
     }
     local lastState = nil
+    local lastKnownClass = nil
     local statFlip = false
     local lastReplayAt = 0
     local runEndFirstSeenAt = nil
@@ -1247,6 +1260,225 @@ local function runDungeon()
     local turnStartTime = nil
     local lastOwnedSignature = ""
     local triggerAttempts = setmetatable({}, { __mode = "k" })
+
+    -- ========================================================================
+    -- DYNAMIC CLASS UPGRADE / SUBCLASS ELIGIBILITY ENGINE (ALL CLASSES)
+    -- Built dynamically from ReplicatedStorage.Data.ClassData + WildsData + Encounters
+    -- ========================================================================
+    local SubclassUpgradeRegistry = {}
+
+    callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+        if type(ClassData) ~= "table" then
+            return
+        end
+
+        local wildsBySubclass = {}
+        if type(WildsData) == "table" and type(WildsData.Items) == "table" then
+            for _, item in ipairs(WildsData.Items) do
+                if type(item) == "table" and item.Kind == "Subclass" and not item.Later and not item.Closed and type(item.Class) == "string" then
+                    wildsBySubclass[item.Class] = item
+                end
+            end
+        end
+
+        local encountersBySummons = {}
+        local encountersById = {}
+        if EncountersFolder then
+            for _, mod in ipairs(EncountersFolder:GetChildren()) do
+                if mod:IsA("ModuleScript") then
+                    local okEnc, encData = pcall(require, mod)
+                    if okEnc and type(encData) == "table" then
+                        encountersById[mod.Name] = encData
+                        if type(encData.Summons) == "string" then
+                            encountersBySummons[encData.Summons] = encountersBySummons[encData.Summons] or {}
+                            table.insert(encountersBySummons[encData.Summons], { Id = mod.Name, Data = encData })
+                        end
+                    end
+                end
+            end
+        end
+
+        for baseClass, cInfo in pairs(ClassData) do
+            if type(cInfo) == "table" and cInfo.Parent == nil and type(cInfo.Subclasses) == "table" and #cInfo.Subclasses > 0 then
+                local specs = {}
+                for _, sub in ipairs(cInfo.Subclasses) do
+                    if type(sub) == "table" and type(sub.Id) == "string" then
+                        local wItem = wildsBySubclass[sub.Id]
+                        local summonsId = wItem and wItem.Id or nil
+                        local primaryEncId = wItem and wItem.Encounter or nil
+                        local primaryEnc = primaryEncId and encountersById[primaryEncId] or nil
+
+                        local reqLevel = 20
+                        local alsoReqs = nil
+                        if wItem and type(wItem.Req) == "table" and wItem.Req.Type == "classLevel" then
+                            reqLevel = tonumber(wItem.Req.Count) or 20
+                            if type(wItem.Req.Also) == "table" then
+                                alsoReqs = wItem.Req.Also
+                            end
+                        end
+
+                        local minDread = (primaryEnc and (tonumber(primaryEnc.MinDread) or tonumber(primaryEnc.SummonsMinDread))) or 15
+                        local keywords = {}
+                        local seenKw = {}
+                        local function addKw(str)
+                            if type(str) == "string" then
+                                local clean = str:lower():gsub("^%s+", ""):gsub("%s+$", "")
+                                if #clean >= 4 and not seenKw[clean] then
+                                    seenKw[clean] = true
+                                    table.insert(keywords, clean)
+                                end
+                            end
+                        end
+
+                        addKw(sub.Id)
+                        addKw(sub.Name)
+                        if summonsId then addKw(summonsId) end
+                        if wItem and wItem.Name then addKw(wItem.Name) end
+                        if primaryEncId then addKw(primaryEncId) end
+                        if primaryEnc and primaryEnc.MapName then addKw(primaryEnc.MapName) end
+                        if summonsId and encountersBySummons[summonsId] then
+                            for _, linked in ipairs(encountersBySummons[summonsId]) do
+                                addKw(linked.Id)
+                                if linked.Data.MapName then
+                                    addKw(linked.Data.MapName)
+                                end
+                            end
+                        end
+                        -- Also include threshold / chained trial rooms (e.g. HedgewoodThreshold -> "Beneath the Witch Tree")
+                        if primaryEncId == "Hedgewood" then
+                            addKw("beneath the witch tree")
+                            addKw("ember-eater")
+                        elseif primaryEncId == "RedCairn" then
+                            addKw("hrolf")
+                            addKw("red cairn")
+                        elseif primaryEncId == "PaleHedge" then
+                            addKw("pale hedge")
+                            addKw("the salle")
+                        elseif primaryEncId == "SunkenBarrow" then
+                            addKw("sunken barrow")
+                            addKw("barrow king")
+                        elseif primaryEncId == "Saintsmire" then
+                            addKw("saintsmire")
+                            addKw("the knell")
+                        elseif primaryEncId == "Stormbreak" then
+                            addKw("stormbreak")
+                        end
+
+                        table.insert(specs, {
+                            BaseClass = baseClass,
+                            TargetId = sub.Id,
+                            TargetName = sub.Name or sub.Id,
+                            UnlockText = tostring(sub.Unlock or ""),
+                            SummonsId = summonsId,
+                            SummonsName = wItem and wItem.Name or nil,
+                            EncounterId = primaryEncId,
+                            MapName = primaryEnc and primaryEnc.MapName or primaryEncId,
+                            RequiredClassLevel = reqLevel,
+                            AlsoClassReqs = alsoReqs,
+                            RequiredDread = minDread,
+                            Keywords = keywords,
+                        })
+                    end
+                end
+                if #specs > 0 then
+                    SubclassUpgradeRegistry[baseClass] = specs
+                end
+            end
+        end
+    end)
+
+    local function getCurrentClassName(unit)
+        local c = unit or LocalPlayer.Character
+        return (c and c:GetAttribute("Class"))
+            or LocalPlayer:GetAttribute("ChatClass")
+            or LocalPlayer:GetAttribute("Class")
+            or "Warrior"
+    end
+
+    -- Dynamic Class Upgrade Eligibility Checker supporting ALL classes via live ClassData & WildsData
+    local function canUpgradeClass(unit)
+        local c = unit or LocalPlayer.Character
+        local curClass = getCurrentClassName(c)
+        local classEntry = type(ClassData) == "table" and ClassData[curClass] or nil
+
+        -- Already promoted to a Subclass (Parent ~= nil) or unknown class without Subclasses
+        if not classEntry or type(classEntry.Parent) == "string" then
+            return false, {
+                CurrentClass = curClass,
+                AlreadyUpgraded = (classEntry ~= nil and type(classEntry.Parent) == "string"),
+                ParentClass = classEntry and classEntry.Parent or nil,
+                Reason = "AlreadyUpgraded",
+            }
+        end
+
+        local specs = SubclassUpgradeRegistry[curClass]
+        if not specs or #specs == 0 then
+            return false, {
+                CurrentClass = curClass,
+                AlreadyUpgraded = false,
+                Reason = "NoSubclassAvailable",
+            }
+        end
+
+        local spec = specs[1]
+        local chatClass = LocalPlayer:GetAttribute("ChatClass")
+        local chatLevel = tonumber(LocalPlayer:GetAttribute("ChatLevel"))
+        local inRunLevel = tonumber(c and c:GetAttribute("Level")) or 1
+        local curDread = tonumber(GameFolder and GameFolder:GetAttribute("Dread")) or 0
+
+        local charSummons = c and (c:GetAttribute("Summons") or c:GetAttribute("Heirloom")) or nil
+        local playerSummons = LocalPlayer:GetAttribute("Summons")
+        local hasSummonsFlag = (spec.SummonsId ~= nil)
+            and (charSummons == spec.SummonsId or playerSummons == spec.SummonsId)
+
+        -- Mastery level check (ChatLevel reflects permanent Class Mastery Level for active ChatClass)
+        local masteryLevel = (chatLevel ~= nil and (chatClass == nil or chatClass == curClass)) and chatLevel or inRunLevel
+        local levelMet = (masteryLevel >= spec.RequiredClassLevel)
+        local dreadMet = (curDread >= spec.RequiredDread) or hasSummonsFlag
+
+        local eligible = levelMet and dreadMet
+        return eligible, {
+            CurrentClass = curClass,
+            TargetSubclass = spec.TargetId,
+            TargetName = spec.TargetName,
+            UnlockText = spec.UnlockText,
+            SummonsId = spec.SummonsId,
+            EncounterId = spec.EncounterId,
+            MapName = spec.MapName,
+            MasteryLevel = masteryLevel,
+            InRunLevel = inRunLevel,
+            RequiredClassLevel = spec.RequiredClassLevel,
+            Dread = curDread,
+            RequiredDread = spec.RequiredDread,
+            HasSummonsFlag = hasSummonsFlag,
+            LevelMet = levelMet,
+            DreadMet = dreadMet,
+            Reason = eligible and "Eligible" or ((not levelMet and "MasteryLevelBelowRequirement") or "DreadBelowRequirement"),
+        }
+    end
+    env.GrimwildsCanUpgradeClass = canUpgradeClass
+
+    local function matchesClassUpgradeText(rawText)
+        if type(rawText) ~= "string" or rawText == "" then
+            return false, nil
+        end
+        local low = rawText:lower()
+        local curClass = getCurrentClassName()
+        local specs = SubclassUpgradeRegistry[curClass]
+        if specs then
+            for _, spec in ipairs(specs) do
+                for _, kw in ipairs(spec.Keywords) do
+                    if low:find(kw, 1, true) then
+                        return true, spec.TargetId
+                    end
+                end
+            end
+        end
+        if low:find("subclass", 1, true) or low:find("unlock the ", 1, true) or low:find("class trial", 1, true) then
+            return true, nil
+        end
+        return false, nil
+    end
 
     local function resetCampSession()
         campSession.BountyChecked = false
@@ -2362,29 +2594,65 @@ local function runDungeon()
             end
         end
 
-        -- 1c. NPC / Shrine Dialogue Modal (MainUI.Dialogue — distinct from Voting.Stage.Event)
+        -- 1c. NPC / Shrine / Class-Trial Dialogue Modal (MainUI.Dialogue)
         local dlg = UI.Dialogue
-        if Config.AutoVoteEvents and dlg and dlg.IsOpen and not dlg.Busy and type(dlg.Choices) == "table" and #dlg.Choices > 0 then
-            local pickChoice = nil
-            for _, c in ipairs(dlg.Choices) do
-                if type(c) == "table" and c.Topic and c.Topic.Action then
-                    pickChoice = c
-                    break
-                end
+        if (Config.AutoVoteEvents or Config.AutoClassUpgrade) and dlg and dlg.IsOpen and not dlg.Busy then
+            if dlg.Typing and type(dlg.FinishTyping) == "function" then
+                pcall(dlg.FinishTyping, dlg)
+                return true, 0.12
             end
-            if not pickChoice then
-                for _, c in ipairs(dlg.Choices) do
-                    if type(c) == "table" and c.Leave then
-                        pickChoice = c
-                        break
+            if type(dlg.Choices) == "table" and #dlg.Choices > 0 then
+                local pickChoice = nil
+                local canPromote = Config.AutoClassUpgrade and (select(1, canUpgradeClass()) or matchesClassUpgradeText(tostring(dlg.NpcId or "")))
+
+                -- 1) Class Upgrade / Promotion / Trial choices first
+                if Config.AutoClassUpgrade then
+                    for _, c in ipairs(dlg.Choices) do
+                        if type(c) == "table" and not c.Leave and not c.Back then
+                            local txt = (tostring(c.Text or "") .. " " .. tostring(c.Sub or "") .. " " .. tostring(c.Topic and c.Topic.Action or "")):lower()
+                            if matchesClassUpgradeText(txt)
+                                or (canPromote and (txt:find("accept", 1, true) or txt:find("train", 1, true) or txt:find("trial", 1, true)
+                                    or txt:find("oath", 1, true) or txt:find("embrace", 1, true) or txt:find("unlock", 1, true)
+                                    or txt:find("promote", 1, true) or txt:find("ascend", 1, true) or txt:find("challenge", 1, true)))
+                            then
+                                pickChoice = c
+                                break
+                            end
+                        end
                     end
                 end
-            end
-            pickChoice = pickChoice or dlg.Choices[1]
-            if pickChoice then
-                setStatus("Dialogue: Choosing " .. tostring(pickChoice.Text or "Option"))
-                pcall(dlg.Choose, dlg, pickChoice)
-                return true, 0.45
+
+                -- 2) Actionable NPC topics (skip pure shop "Trade" unless no other action exists)
+                if not pickChoice then
+                    for _, c in ipairs(dlg.Choices) do
+                        if type(c) == "table" and c.Topic and c.Topic.Action and c.Topic.Action ~= "Trade" then
+                            pickChoice = c
+                            break
+                        end
+                    end
+                end
+                if not pickChoice then
+                    for _, c in ipairs(dlg.Choices) do
+                        if type(c) == "table" and c.Topic and c.Topic.Action then
+                            pickChoice = c
+                            break
+                        end
+                    end
+                end
+                if not pickChoice then
+                    for _, c in ipairs(dlg.Choices) do
+                        if type(c) == "table" and c.Leave then
+                            pickChoice = c
+                            break
+                        end
+                    end
+                end
+                pickChoice = pickChoice or dlg.Choices[1]
+                if pickChoice then
+                    setStatus("Dialogue: Choosing " .. tostring(pickChoice.Text or "Option"))
+                    pcall(dlg.Choose, dlg, pickChoice)
+                    return true, 0.45
+                end
             end
         end
 
@@ -3849,8 +4117,67 @@ local function runDungeon()
         end
     end
 
+    local function pickClassUpgradeEventChoice(choices, promptSig)
+        if not Config.AutoClassUpgrade or #choices == 0 then
+            return nil, nil
+        end
+
+        local eligible, eligInfo = canUpgradeClass()
+        local promptMatchesClass, matchedSub = matchesClassUpgradeText(promptSig)
+        if not eligible and not promptMatchesClass then
+            return nil, nil
+        end
+
+        local function isRetreatOption(lowTxt)
+            return lowTxt:find("head back", 1, true)
+                or lowTxt:find("turn back", 1, true)
+                or lowTxt:find("walk away", 1, true)
+                or lowTxt:find("leave", 1, true)
+                or lowTxt:find("refuse", 1, true)
+                or lowTxt:find("flee", 1, true)
+                or lowTxt:find("run", 1, true)
+        end
+
+        -- 1. Direct option text matching Subclass / Trial / Advance keywords
+        for _, ch in ipairs(choices) do
+            local low = ch.Text
+            if not isRetreatOption(low) then
+                local hitKw, subId = matchesClassUpgradeText(low)
+                if hitKw
+                    or low:find("head inside", 1, true)
+                    or low:find("step inside", 1, true)
+                    or low:find("enter the", 1, true)
+                    or low:find("accept", 1, true)
+                    or low:find("embrace", 1, true)
+                    or low:find("swear", 1, true)
+                    or low:find("claim", 1, true)
+                    or low:find("challenge", 1, true)
+                    or low:find("talk", 1, true)
+                    or low:find("speak", 1, true)
+                    or low:find("listen", 1, true)
+                then
+                    local tag = subId or matchedSub or (eligInfo and eligInfo.TargetSubclass) or "Subclass"
+                    return ch.Index, "Class Upgrade (" .. tostring(tag) .. "): Option #" .. tostring(ch.Index)
+                end
+            end
+        end
+
+        -- 2. If the event scene itself is a Subclass Trial threshold (e.g. HedgewoodThreshold), pick first non-retreat option
+        if promptMatchesClass then
+            for _, ch in ipairs(choices) do
+                if not isRetreatOption(ch.Text) then
+                    local tag = matchedSub or (eligInfo and eligInfo.TargetSubclass) or "Subclass"
+                    return ch.Index, "Class Trial (" .. tostring(tag) .. "): Advancing #" .. tostring(ch.Index)
+                end
+            end
+        end
+
+        return nil, nil
+    end
+
     local function handleEvent()
         local choices = collectEventChoices()
+        local promptSig = buildEventPromptSignature(choices)
         local hasBossDialogue = false
         for _, ch in ipairs(choices) do
             if ch.Text:find("draw your weapons", 1, true) or isBossSummonEventText(ch.Text) then
@@ -3858,8 +4185,9 @@ local function runDungeon()
                 break
             end
         end
+        local hasUpgradeEvent = Config.AutoClassUpgrade and (matchesClassUpgradeText(promptSig))
 
-        if not Config.AutoVoteEvents and not (Config.AutoSummonBoss and hasBossDialogue) then
+        if not Config.AutoVoteEvents and not (Config.AutoSummonBoss and hasBossDialogue) and not hasUpgradeEvent then
             setStatus("Event: Manual")
             return Config.LoopInterval
         end
@@ -3869,7 +4197,6 @@ local function runDungeon()
             return Config.LoopInterval
         end
 
-        local promptSig = buildEventPromptSignature(choices)
         if promptSig ~= lastEventPromptSig then
             lastEventPromptSig = promptSig
             lastTriedEventIdx = nil
@@ -3910,29 +4237,41 @@ local function runDungeon()
 
             if #availableChoices > 0 then
                 chosenIdx = availableChoices[1].Index
-                local smartIdx, smartStatus = pickOptimalSceneMinigameChoice(availableChoices)
-                if smartIdx ~= nil and not eventRejectedIndices[smartIdx] then
-                    chosenIdx = smartIdx
-                    customReason = smartStatus
-                else
-                    local pickedBossOpt = false
 
-                    -- Prefer Boss summon / challenge / intro options when healthy and AutoSummonBoss is ON
-                    if Config.AutoSummonBoss and hpRatio >= 0.45 then
-                        for _, ch in ipairs(availableChoices) do
-                            if isBossSummonEventText(ch.Text) then
-                                chosenIdx = ch.Index
-                                pickedBossOpt = true
-                                break
+                -- Priority 1: Class Upgrade / Subclass Trial Event Choice when eligible & healthy
+                local upgIdx, upgReason = nil, nil
+                if hpRatio >= 0.30 then
+                    upgIdx, upgReason = pickClassUpgradeEventChoice(availableChoices, promptSig)
+                end
+
+                if upgIdx ~= nil and not eventRejectedIndices[upgIdx] then
+                    chosenIdx = upgIdx
+                    customReason = upgReason
+                else
+                    local smartIdx, smartStatus = pickOptimalSceneMinigameChoice(availableChoices)
+                    if smartIdx ~= nil and not eventRejectedIndices[smartIdx] then
+                        chosenIdx = smartIdx
+                        customReason = smartStatus
+                    else
+                        local pickedBossOpt = false
+
+                        -- Prefer Boss summon / challenge / intro options when healthy and AutoSummonBoss is ON
+                        if Config.AutoSummonBoss and hpRatio >= 0.45 then
+                            for _, ch in ipairs(availableChoices) do
+                                if isBossSummonEventText(ch.Text) then
+                                    chosenIdx = ch.Index
+                                    pickedBossOpt = true
+                                    break
+                                end
                             end
                         end
-                    end
 
-                    if not pickedBossOpt and hpRatio < 0.45 then
-                        for _, ch in ipairs(availableChoices) do
-                            if not isDangerousEventText(ch.Text) and not isBossSummonEventText(ch.Text) then
-                                chosenIdx = ch.Index
-                                break
+                        if not pickedBossOpt and hpRatio < 0.45 then
+                            for _, ch in ipairs(availableChoices) do
+                                if not isDangerousEventText(ch.Text) and not isBossSummonEventText(ch.Text) then
+                                    chosenIdx = ch.Index
+                                    break
+                                end
                             end
                         end
                     end
@@ -4032,8 +4371,12 @@ local function runDungeon()
 
         if mode == "Paths" and type(UI.PathCards) == "table" then
             local hpRatio = getUnitVitals()
+            local canPromoteClass = Config.AutoClassUpgrade and select(1, canUpgradeClass())
+            local curClass = getCurrentClassName()
+            local notAlreadyPromoted = not (type(ClassData) == "table" and ClassData[curClass] and type(ClassData[curClass].Parent) == "string")
             local bestIndex = nil
             local bestScore = -1e9
+            local bestReason = nil
 
             for i, card in pairs(UI.PathCards) do
                 if type(i) == "number"
@@ -4045,14 +4388,34 @@ local function runDungeon()
                     local roomType = tostring(styleLbl or (cardLbl and cardLbl.Text) or ""):upper()
                     local isVeiled = card and card:GetAttribute("Veiled") == true
 
+                    local nameLbl = card and card:FindFirstChild("NameLabel", true)
+                    local descLbl = card and card:FindFirstChild("Description", true)
+                    local cardTitle = tostring((nameLbl and nameLbl.Text) or "")
+                    local cardDesc = tostring((descLbl and descLbl.Text) or ""):gsub("<[^>]+>", " ")
+                    local combinedCardText = cardTitle .. " " .. cardDesc .. " " .. roomType
+
+                    local isClassUpgradeCard, targetSub = false, nil
+                    if Config.AutoClassUpgrade and notAlreadyPromoted and not isVeiled then
+                        isClassUpgradeCard, targetSub = matchesClassUpgradeText(combinedCardText)
+                        if roomType:find("CAIRN") and curClass == "Warrior" then
+                            isClassUpgradeCard = true
+                            targetSub = targetSub or "Berserker"
+                        end
+                    end
+
                     local score = 65
-                    if isVeiled and roomType == "" then
+                    local cardReason = nil
+                    if isClassUpgradeCard and (canPromoteClass or cardDesc:lower():find("summons", 1, true) or roomType:find("CAIRN")) and hpRatio >= 0.30 then
+                        -- Highest priority over Fight/Gather/Event/Boss so eligible Class Trials are never missed!
+                        score = 220
+                        cardReason = "Voting: Class Upgrade (" .. tostring(targetSub or cardTitle) .. ") #" .. tostring(i)
+                    elseif isVeiled and roomType == "" then
                         score = 45
                     elseif roomType:find("CAMP") then
                         score = (hpRatio < Config.CampPathThreshold) and 130 or 55
                     elseif roomType:find("DESCENT") then
                         score = 80
-                    elseif roomType:find("BOSS") or roomType:find("GUARDIAN") then
+                    elseif roomType:find("BOSS") or roomType:find("GUARDIAN") or roomType:find("CAIRN") then
                         score = (hpRatio < Config.AvoidBossThreshold) and 10 or 90
                     elseif roomType:find("EVENT") or roomType:find("SHRINE") then
                         score = 72
@@ -4067,13 +4430,14 @@ local function runDungeon()
                     if score > bestScore then
                         bestScore = score
                         bestIndex = i
+                        bestReason = cardReason
                     end
                 end
             end
 
             if bestIndex then
                 lastVoteAt = os.clock()
-                setStatus("Voting: Path #" .. tostring(bestIndex))
+                setStatus(bestReason or ("Voting: Path #" .. tostring(bestIndex)))
                 pcall(function()
                     PlayerRequest:FireServer("SetVote", bestIndex)
                 end)
@@ -4539,7 +4903,27 @@ local function runDungeon()
         end
         if InteractableHandler and InteractableHandler.Interactables then
             local obj = InteractableHandler.Interactables[model]
-            if obj and obj.Busy then
+            if obj then
+                if obj.Busy then
+                    return false
+                end
+                if type(obj.CanPrompt) == "function" then
+                    local okCP, canP = pcall(obj.CanPrompt, obj)
+                    if okCP and canP == false then
+                        return false
+                    end
+                end
+            end
+        end
+        if model.Name == "Villager" then
+            -- Only auto-talk to non-merchant / quest / trial NPCs (avoid looping town shopkeepers)
+            local npcId = tostring(model:GetAttribute("NpcId") or "")
+            local SHOP_NPCS = {
+                Bryony = true, Fennel = true, Hazel = true, Wynn = true,
+                Tamsin = true, Sorrel = true, Dunric = true, Alder = true,
+                Brenna = true, Marigold = true,
+            }
+            if SHOP_NPCS[npcId] and not matchesClassUpgradeText(npcId) then
                 return false
             end
         end
@@ -5110,6 +5494,11 @@ local function runDungeon()
             local state = ClientHandler.State
             setVitals(state or "Loading", cls, hp, maxHp, mana, maxMana)
 
+            -- Immediately refresh owned skills dropdown whenever Class upgrades/changes!
+            if cls ~= lastKnownClass then
+                lastKnownClass = cls
+                lastOwnedSignature = ""
+            end
             syncOwnedSkillDropdownIfChanged()
 
             if not Config.Enabled then
