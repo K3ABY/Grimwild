@@ -6,6 +6,9 @@
 --   Main Dungeon: Place 80862109700822
 -- ============================================================================
 
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService") -- เพิ่มบรรทัดนี้
+local VirtualUser = game:GetService("VirtualUser")
 local PathfindingService = game:GetService("PathfindingService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -565,16 +568,92 @@ local function createUI()
             MacLib:SetFolder("GrimwildsAuto")
         end)
 
+        local BASE_W, BASE_H = 720, 500
         local Window = MacLib:Window({
             Title = "Grimwilds Auto",
             Subtitle = "Full AFK Auto-Play",
-            Size = UDim2.fromOffset(780, 580),
+            Size = UDim2.fromOffset(BASE_W, BASE_H),
             DragStyle = 1,
             ShowUserInfo = true,
             Keybind = Enum.KeyCode.RightControl,
             AcrylicBlur = true,
         })
         LoadedWindow = Window
+
+        -- Responsive UIScale (Auto-fits Mobile ~82-85% & PC ~42-52%)
+        task.defer(function()
+            callWithIdentity(EXECUTOR_IDENTITY, function()
+                local mainFrame = nil
+                if type(Window) == "table" then
+                    for _, key in ipairs({ "Base", "Main", "Frame", "Window", "Root" }) do
+                        local v = rawget(Window, key)
+                        if typeof(v) == "Instance" and v:IsA("GuiObject") then
+                            mainFrame = v
+                            break
+                        end
+                    end
+                end
+
+                if not mainFrame then
+                    local roots = {}
+                    if type(gethui) == "function" then
+                        local okH, hui = pcall(gethui)
+                        if okH and hui then table.insert(roots, hui) end
+                    end
+                    local okCG, cg = pcall(game.GetService, game, "CoreGui")
+                    if okCG and cg then table.insert(roots, cg) end
+
+                    for _, root in ipairs(roots) do
+                        for _, desc in ipairs(root:GetDescendants()) do
+                            if desc:IsA("TextLabel") and desc.Text == "Grimwilds Auto" then
+                                local sg = desc:FindFirstAncestorOfClass("ScreenGui")
+                                if sg then
+                                    for _, child in ipairs(sg:GetChildren()) do
+                                        if child:IsA("GuiObject") and child.AbsoluteSize.X >= 300 then
+                                            mainFrame = child
+                                            break
+                                        end
+                                    end
+                                end
+                                if mainFrame then break end
+                            end
+                        end
+                        if mainFrame then break end
+                    end
+                end
+
+                if not mainFrame then return end
+
+                local uiScale = mainFrame:FindFirstChild("ResponsiveScale")
+                if not (uiScale and uiScale:IsA("UIScale")) then
+                    uiScale = Instance.new("UIScale")
+                    uiScale.Name = "ResponsiveScale"
+                    uiScale.Parent = mainFrame
+                end
+
+                local function updateUiScale()
+                    local cam = workspace.CurrentCamera
+                    if not (cam and uiScale and uiScale.Parent) then return end
+                    local vp = cam.ViewportSize
+                    if vp.X <= 0 or vp.Y <= 0 then return end
+
+                    local isMobile = UserInputService.TouchEnabled and (vp.X < 1000 or vp.Y < 600)
+                    local scale
+                    if isMobile then
+                        scale = math.clamp(math.min((vp.X * 0.82) / BASE_W, (vp.Y * 0.85) / BASE_H), 0.45, 1.0)
+                    else
+                        scale = math.clamp(math.min((vp.X * 0.42) / BASE_W, (vp.Y * 0.52) / BASE_H), 0.65, 1.15)
+                    end
+                    uiScale.Scale = scale
+                end
+
+                updateUiScale()
+                local cam = workspace.CurrentCamera
+                if cam then
+                    table.insert(Connections, cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateUiScale))
+                end
+            end)
+        end)
 
         local TabGroup = Window:TabGroup()
 
