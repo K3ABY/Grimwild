@@ -91,6 +91,11 @@ local DEFAULT_CONFIG = {
     FleeGatherAtStage = 3,          -- 1 .. 3
 
     -- Tab 5: Settings
+    WebhookEnabled = false,
+    WebhookUrl = "",
+    WebhookNotifyRunEnd = true,
+    WebhookNotifyRare = true,       -- Relics, Legendary Boons, Class Upgrades, Boss Fights
+    WebhookNotifyErrors = true,     -- Teleport failures / prolonged stalls
     LoopInterval = 0.25,            -- 0.10 .. 1.00s
     PromptCooldown = 0.45,          -- 0.15 .. 2.50s per-target remote/prompt cooldown
 }
@@ -165,6 +170,180 @@ env.GrimwildsAutoCleanup = function()
 end
 
 -- ============================================================================
+-- NON-BLOCKING DISCORD WEBHOOK NOTIFIER (EXECUTOR HTTP, RATE-LIMITED, DEDUPED)
+-- ============================================================================
+local HttpService = game:GetService("HttpService")
+
+local function resolveHttpRequest()
+    local fn = nil
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(request) == "function" then
+            fn = request
+        elseif type(http_request) == "function" then
+            fn = http_request
+        elseif type(syn) == "table" and type(syn.request) == "function" then
+            fn = syn.request
+        elseif type(fluxus) == "table" and type(fluxus.request) == "function" then
+            fn = fluxus.request
+        elseif type(http) == "table" and type(http.request) == "function" then
+            fn = http.request
+        end
+    end)
+    return fn
+end
+
+local HttpRequestFn = resolveHttpRequest()
+local HTTP_FN_NAME = (function()
+    local name = "none"
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if HttpRequestFn == nil then return end
+        if type(request) == "function" and HttpRequestFn == request then
+            name = "request"
+        elseif type(http_request) == "function" and HttpRequestFn == http_request then
+            name = "http_request"
+        elseif type(syn) == "table" and HttpRequestFn == syn.request then
+            name = "syn.request"
+        elseif type(fluxus) == "table" and HttpRequestFn == fluxus.request then
+            name = "fluxus.request"
+        else
+            name = "http.request"
+        end
+    end)
+    return name
+end)()
+env.GrimwildsWebhookHttpFn = HTTP_FN_NAME
+
+local WEBHOOK_MIN_GAP = 2.0
+local webhookLastSentAt = -1e9
+local webhookDedupe = {}
+
+-- Overridden by runDungeon() with live dungeon stats; lobby falls back to player attributes
+local WebhookStatsProvider = function()
+    local c = LocalPlayer.Character
+    return {
+        Class = (c and c:GetAttribute("Class")) or LocalPlayer:GetAttribute("ChatClass") or "-",
+        Level = LocalPlayer:GetAttribute("ChatLevel"),
+        State = (game.PlaceId == LOBBY_PLACE_ID) and "Lobby" or "Dungeon",
+        Gold = LocalPlayer:GetAttribute("RunGoldEarned"),
+        HP = c and string.format("%d/%d", math.round(c:GetAttribute("Health") or 0), math.round(c:GetAttribute("MaxHealth") or 0)) or "-",
+    }
+end
+
+local function isValidWebhookUrl(url)
+    if type(url) ~= "string" then return false end
+    url = url:gsub("^%s+", ""):gsub("%s+$", "")
+    return url:sub(1, 33) == "https://discord.com/api/webhooks/"
+        or url:sub(1, 36) == "https://discordapp.com/api/webhooks/"
+        or url:sub(1, 40) == "https://canary.discord.com/api/webhooks/"
+        or url:sub(1, 39) == "https://ptb.discord.com/api/webhooks/"
+end
+
+-- sendWebhook(title, description, colorHex, fields, opts)
+-- opts.DedupeKey : skip if same key was already sent | opts.Force : bypass enabled/rate checks (Test button)
+-- opts.OnResult  : callback(success:boolean, info:string) executed on completion
+local function sendWebhook(title, description, colorHex, fields, opts)
+    opts = opts or {}
+    local url = tostring(Config.WebhookUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+
+    local function finish(ok, info)
+        if type(opts.OnResult) == "function" then
+            task.spawn(function()
+                pcall(opts.OnResult, ok, info)
+            end)
+        end
+        return ok
+    end
+
+    if not opts.Force and not Config.WebhookEnabled then
+        return finish(false, "Webhook disabled")
+    end
+    if not isValidWebhookUrl(url) then
+        return finish(false, "Invalid Discord webhook URL")
+    end
+    if not HttpRequestFn then
+        HttpRequestFn = resolveHttpRequest()
+        if not HttpRequestFn then
+            return finish(false, "No executor HTTP request function")
+        end
+    end
+    if opts.DedupeKey then
+        if webhookDedupe[opts.DedupeKey] then
+            return finish(false, "Deduped")
+        end
+        webhookDedupe[opts.DedupeKey] = true
+    end
+    local now = os.clock()
+    if not opts.Force and (now - webhookLastSentAt) < WEBHOOK_MIN_GAP then
+        if opts.DedupeKey then webhookDedupe[opts.DedupeKey] = nil end
+        return finish(false, "Rate limited")
+    end
+    webhookLastSentAt = now
+
+    local okStats, stats = pcall(WebhookStatsProvider)
+    stats = (okStats and type(stats) == "table") and stats or {}
+
+    local colorInt = tonumber(tostring(colorHex or "8E7CC3"):gsub("#", ""), 16) or 0x8E7CC3
+    local embedFields = {
+        { name = "Player", value = tostring(LocalPlayer.Name), inline = true },
+        { name = "Class", value = tostring(stats.Class or "-") .. (stats.Level and (" (Lv " .. tostring(stats.Level) .. ")") or ""), inline = true },
+        { name = "State", value = tostring(stats.State or "-"), inline = true },
+        { name = "Gold (Run)", value = tostring(stats.Gold or "-"), inline = true },
+        { name = "HP", value = tostring(stats.HP or "-"), inline = true },
+    }
+    if stats.Zone then
+        table.insert(embedFields, { name = "Zone", value = tostring(stats.Zone), inline = true })
+    end
+    for _, f in ipairs(type(fields) == "table" and fields or {}) do
+        if type(f) == "table" and f.name and f.value ~= nil then
+            table.insert(embedFields, { name = tostring(f.name):sub(1, 256), value = tostring(f.value):sub(1, 1024), inline = f.inline ~= false })
+        end
+    end
+
+    local payload = {
+        username = "Grimwilds Auto",
+        embeds = { {
+            title = tostring(title or "Grimwilds"):sub(1, 256),
+            description = tostring(description or ""):sub(1, 4000),
+            color = colorInt,
+            fields = embedFields,
+            footer = { text = "Grimwilds Auto • " .. HTTP_FN_NAME },
+            timestamp = DateTime.now():ToIsoDate(),
+        } },
+    }
+
+    local okEnc, body = pcall(HttpService.JSONEncode, HttpService, payload)
+    if not okEnc then
+        return finish(false, "JSON encode failed")
+    end
+
+    task.spawn(function()
+        local okReq, res = false, nil
+        callWithIdentity(EXECUTOR_IDENTITY, function()
+            okReq, res = pcall(HttpRequestFn, {
+                Url = url,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body,
+            })
+        end)
+        local code = (okReq and type(res) == "table") and tonumber(res.StatusCode) or nil
+        local success = okReq and (code == nil or (code >= 200 and code < 300))
+        env.GrimwildsWebhookLastResult = string.format("%s (HTTP %s)", success and "OK" or "FAIL", tostring(code or (okReq and "?" or res)))
+        finish(success, env.GrimwildsWebhookLastResult)
+    end)
+    return true
+end
+env.GrimwildsSendWebhook = sendWebhook
+
+local function resetWebhookDedupe(prefix)
+    for k in pairs(webhookDedupe) do
+        if prefix == nil or tostring(k):sub(1, #prefix) == prefix then
+            webhookDedupe[k] = nil
+        end
+    end
+end
+
+-- ============================================================================
 -- ANTI-AFK & TELEPORT FAILURE MONITOR
 -- ============================================================================
 table.insert(Connections, LocalPlayer.Idled:Connect(function()
@@ -174,10 +353,18 @@ table.insert(Connections, LocalPlayer.Idled:Connect(function()
     end)
 end))
 
+local lastTeleportWebhookAt = -1e9
 table.insert(Connections, TeleportService.TeleportInitFailed:Connect(function(_player, teleportResult, errorMessage)
     if Config.AutoRecoverTeleport then
         LastTeleportFailedAt = os.clock()
         env.GrimwildsAutoLastTeleportError = tostring(teleportResult) .. ": " .. tostring(errorMessage)
+    end
+    if Config.WebhookNotifyErrors and (os.clock() - lastTeleportWebhookAt) >= 30 then
+        lastTeleportWebhookAt = os.clock()
+        sendWebhook("⚠️ Teleport Failed", "Teleport attempt failed; auto-recovery will retry.", "E06666", {
+            { name = "Result", value = tostring(teleportResult) },
+            { name = "Message", value = tostring(errorMessage), inline = false },
+        })
     end
 end))
 
@@ -949,6 +1136,79 @@ local function createUI()
             end,
         }, "PromptCooldown")
 
+        -- Discord Webhook Controls
+        local SetWebhook = SettingsTab:Section({ Side = "Left" })
+        pcall(function()
+            SetWebhook:Header({ Text = "Discord Webhook" })
+        end)
+
+        SetWebhook:Toggle({
+            Name = "Enable Discord Webhook",
+            Default = Config.WebhookEnabled,
+            Callback = function(state)
+                Config.WebhookEnabled = state
+            end,
+        }, "WebhookEnabled")
+
+        pcall(function()
+            SetWebhook:Input({
+                Name = "Discord Webhook URL",
+                Placeholder = "https://discord.com/api/webhooks/...",
+                AcceptedCharacters = "All",
+                Default = tostring(Config.WebhookUrl or ""),
+                Callback = function(text)
+                    Config.WebhookUrl = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                end,
+                onChanged = function(text)
+                    Config.WebhookUrl = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                end,
+            }, "WebhookUrl")
+        end)
+
+        SetWebhook:Toggle({
+            Name = "Notify on Run End",
+            Default = Config.WebhookNotifyRunEnd,
+            Callback = function(state)
+                Config.WebhookNotifyRunEnd = state
+            end,
+        }, "WebhookNotifyRunEnd")
+
+        SetWebhook:Toggle({
+            Name = "Notify on Boss / Relic / Upgrade",
+            Default = Config.WebhookNotifyRare,
+            Callback = function(state)
+                Config.WebhookNotifyRare = state
+            end,
+        }, "WebhookNotifyRare")
+
+        SetWebhook:Toggle({
+            Name = "Notify on Errors",
+            Default = Config.WebhookNotifyErrors,
+            Callback = function(state)
+                Config.WebhookNotifyErrors = state
+            end,
+        }, "WebhookNotifyErrors")
+
+        SetWebhook:Button({
+            Name = "Test Webhook",
+            Callback = function()
+                local function notify(ok, info)
+                    callWithIdentity(EXECUTOR_IDENTITY, function()
+                        pcall(function()
+                            Window:Notify({
+                                Title = ok and "Webhook Sent" or "Webhook Failed",
+                                Description = tostring(info or ""),
+                                Lifetime = 4,
+                            })
+                        end)
+                    end)
+                end
+                sendWebhook("🧪 Webhook Test", "Grimwilds Auto webhook is connected.", "6AA84F", {
+                    { name = "HTTP Function", value = HTTP_FN_NAME },
+                }, { Force = true, OnResult = notify })
+            end,
+        })
+
         pcall(function()
             MacLib:SetFolder("GrimwildsAuto")
             SettingsTab:InsertConfigSection("Right")
@@ -1133,6 +1393,39 @@ local function runDungeon()
         RequestPlayer = Remotes:WaitForChild("RequestPlayer")
         InteractRequest = Remotes:WaitForChild("InteractRequest")
     end)
+
+    -- Live dungeon stats for Discord Webhook embeds
+    WebhookStatsProvider = function()
+        local c = LocalPlayer.Character
+        local hp = c and math.round(c:GetAttribute("Health") or 0) or 0
+        local maxHp = c and math.round(c:GetAttribute("MaxHealth") or 0) or 0
+        local zone = GameFolder and GameFolder:GetAttribute("Zone")
+        local prog = GameFolder and GameFolder:GetAttribute("ZoneProgress")
+        return {
+            Class = (c and c:GetAttribute("Class")) or LocalPlayer:GetAttribute("ChatClass") or "-",
+            Level = (c and c:GetAttribute("Level")) or LocalPlayer:GetAttribute("ChatLevel"),
+            State = tostring(ClientHandler and ClientHandler.State or "Loading"),
+            Gold = LocalPlayer:GetAttribute("RunGoldEarned") or LocalPlayer:GetAttribute("Gold"),
+            HP = string.format("%d/%d", hp, maxHp),
+            Zone = zone and (tostring(zone) .. (prog and (" • Room " .. tostring(prog)) or "")) or nil,
+        }
+    end
+
+    local function buildRunSummaryFields()
+        local gf = GameFolder
+        if not gf then return {} end
+        return {
+            { name = "Rooms Cleared", value = tostring(gf:GetAttribute("RunCleared") or "-") },
+            { name = "Enemies Slain", value = tostring(gf:GetAttribute("RunSlain") or "-") },
+            { name = "Turns", value = tostring(gf:GetAttribute("RunTurns") or "-") },
+            { name = "Dread", value = tostring(gf:GetAttribute("Dread") or 0) },
+            { name = "Bounty", value = tostring(gf:GetAttribute("BountyTitle") or "-") .. ((gf:GetAttribute("BountyComplete") == true) and " ✅" or "") },
+            { name = "Run State", value = tostring(gf:GetAttribute("RunState") or "-") },
+        }
+    end
+    local lastBossFightFlag = false
+    local consecutiveTickErrors = 0
+    local lastStallWebhookAt = -1e9
 
     -- Build Complete Riddle Knowledge Base (Dynamic from Encounters.RiddlingRaven + Normalized Fallback)
     local function normalizeRiddleKey(str)
@@ -2660,11 +2953,24 @@ local function runDungeon()
         local runEnd = UI.RunEnd
         if runEnd and runEnd.Root and runEnd.Root.Visible then
             local now = os.clock()
+            if runEndFirstSeenAt == nil and Config.WebhookNotifyRunEnd then
+                local alive = GameFolder and GameFolder:GetAttribute("PlayersAlive")
+                local cleared = GameFolder and GameFolder:GetAttribute("RunCleared")
+                local outcome = (alive == false) and "💀 Run Ended (Defeat)" or "🏁 Run Ended"
+                sendWebhook(outcome, string.format("Run finished after %s rooms. Auto %s.", tostring(cleared or "?"), Config.AutoPlayAgain and "replaying" or "returning to lobby"),
+                    (alive == false) and "CC0000" or "F1C232", buildRunSummaryFields(), { DedupeKey = "RunEnd:" .. tostring(game.JobId) .. ":" .. tostring(cleared) })
+            end
             runEndFirstSeenAt = runEndFirstSeenAt or now
 
             -- If teleport failed or stalled > 10s, clear lock flags & force retry
             local teleportFailedRecently = Config.AutoRecoverTeleport and (LastTeleportFailedAt > lastReplayAt)
             local stalledTooLong = Config.AutoRecoverTeleport and ((now - lastReplayAt) >= 10.0) and ((now - runEndFirstSeenAt) >= 10.0)
+
+            if stalledTooLong and Config.WebhookNotifyErrors and (now - runEndFirstSeenAt) >= 30 and (now - lastStallWebhookAt) >= 120 then
+                lastStallWebhookAt = now
+                sendWebhook("⚠️ RunEnd Stalled", string.format("Stuck on RunEnd for %ds; forcing replay/lobby retry.", math.floor(now - runEndFirstSeenAt)), "E69138",
+                    { { name = "Last Teleport Error", value = tostring(env.GrimwildsAutoLastTeleportError or "none"), inline = false } })
+            end
 
             if teleportFailedRecently or stalledTooLong then
                 runEnd.LobbyRequested = nil
@@ -2806,6 +3112,15 @@ local function runDungeon()
                 end
 
                 setStatus(string.format("Boon: Picking #%d (Score %.0f)", bestSlotIndex, bestScore))
+                if Config.WebhookNotifyRare then
+                    local picked = boons.Shown.Cards[bestSlotIndex]
+                    local pKind = type(picked) == "table" and (picked.Kind or (picked.Boon and picked.Boon.Rarity)) or nil
+                    if pKind == "Legendary" or pKind == "Relic" then
+                        local pName = type(picked) == "table" and picked.Boon and (picked.Boon.Name or picked.Boon.Id) or "Unknown"
+                        sendWebhook("🌟 " .. tostring(pKind) .. " Boon Picked", "**" .. tostring(pName) .. "**\n" .. tostring(picked.Boon and picked.Boon.Description or ""):gsub("<[^>]+>", ""), "FF9900", nil,
+                            { DedupeKey = "Boon:" .. draftId })
+                    end
+                end
                 pcall(boons.Choose, boons, bestSlotIndex)
                 return true, 0.65
             end
@@ -2841,6 +3156,12 @@ local function runDungeon()
                 local takeIt = (Config.AutoTakeRelic == true) and (validSlot ~= nil)
                 setStatus(takeIt and ("Relic: Taking slot #" .. tostring(validSlot)) or "Relic: Declining...")
                 pcall(relicPick.Commit, relicPick, takeIt)
+                if takeIt and Config.WebhookNotifyRare then
+                    local relicId = type(relicPick.SlotIds) == "table" and relicPick.SlotIds[validSlot] or nil
+                    local relicInfo = relicId and ItemsData and ItemsData[relicId]
+                    sendWebhook("💎 Relic Claimed", "Picked up a relic: **" .. tostring((relicInfo and relicInfo.Name) or relicId or "Unknown") .. "**", "9900FF", nil,
+                        { DedupeKey = "Relic:" .. tostring(relicId) .. ":" .. tostring(GameFolder and GameFolder:GetAttribute("ZoneProgress")) })
+                end
                 return true, 0.65
             end
         end
@@ -5496,8 +5817,27 @@ local function runDungeon()
 
             -- Immediately refresh owned skills dropdown whenever Class upgrades/changes!
             if cls ~= lastKnownClass then
+                local prevClass = lastKnownClass
                 lastKnownClass = cls
                 lastOwnedSignature = ""
+                local prevEntry = prevClass and type(ClassData) == "table" and ClassData[prevClass]
+                local newEntry = type(ClassData) == "table" and ClassData[cls]
+                if Config.WebhookNotifyRare and prevEntry and newEntry and newEntry.Parent == prevClass then
+                    sendWebhook("⚔️ Class Upgraded!", string.format("**%s** → **%s**", tostring(prevClass), tostring(cls)), "00B3FF", nil,
+                        { DedupeKey = "ClassUp:" .. tostring(cls) })
+                end
+            end
+
+            -- Boss Fight entry notification (GameFolder.BossFight rising edge)
+            local bossFlag = GameFolder and GameFolder:GetAttribute("BossFight") == true
+            if bossFlag and not lastBossFightFlag and Config.WebhookNotifyRare then
+                sendWebhook("👹 Boss Fight", "Entering a boss encounter in " .. tostring(GameFolder:GetAttribute("Zone") or "the Wilds") .. ".", "CC0000", nil,
+                    { DedupeKey = "Boss:" .. tostring(game.JobId) .. ":" .. tostring(GameFolder:GetAttribute("ZoneProgress")) })
+            end
+            lastBossFightFlag = bossFlag and true or false
+            if runEndFirstSeenAt == nil and UI.RunEnd and UI.RunEnd.Root and not UI.RunEnd.Root.Visible then
+                -- RunEnd hidden again -> allow next run's summary
+                resetWebhookDedupe("RunEnd:")
             end
             syncOwnedSkillDropdownIfChanged()
 
@@ -5560,6 +5900,13 @@ local function runDungeon()
         if not okTick then
             setStatus("Recovering: " .. tostring(tickErr):sub(1, 34))
             waitTime = 0.5
+            consecutiveTickErrors = consecutiveTickErrors + 1
+            if consecutiveTickErrors == 10 and Config.WebhookNotifyErrors then
+                sendWebhook("⚠️ Repeated Loop Errors", "Main loop failed 10 ticks in a row; watchdog is recovering.", "E06666",
+                    { { name = "Error", value = tostring(tickErr):sub(1, 900), inline = false } })
+            end
+        else
+            consecutiveTickErrors = 0
         end
 
         task.wait(waitTime or Config.LoopInterval)
