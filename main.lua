@@ -131,6 +131,7 @@ local DEFAULT_CONFIG = {
     FleeGatherAtStage = 3,          -- 1 .. 3
 
     -- Tab 5: Settings & 24/7 AFK
+    UiScale = 100,                  -- 50 .. 140 (% multiplier relative to responsive device fit)
     FpsBoost = false,
     FpsCap = 60,                    -- 15 .. 60
     BlackScreenAfk = false,
@@ -280,6 +281,7 @@ local function saveCustomListsJson()
                 makefolder(CUSTOM_LISTS_FOLDER)
             end
             local data = {
+                UiScale = math.clamp(math.round(tonumber(Config.UiScale) or 100), 50, 140),
                 SkillPriority = type(Config.SkillPriority) == "table" and Config.SkillPriority or {},
                 PathPriority = normalizePathPriorityList(Config.PathPriority),
                 PrioritizeSubclass = (Config.PrioritizeSubclass ~= false),
@@ -303,6 +305,9 @@ local function loadCustomListsJson()
             if type(raw) ~= "string" or raw == "" then return end
             local decoded = HttpService:JSONDecode(raw)
             if type(decoded) ~= "table" then return end
+            if type(decoded.UiScale) == "number" then
+                Config.UiScale = math.clamp(math.round(decoded.UiScale), 50, 140)
+            end
             if type(decoded.SkillPriority) == "table" then
                 local clean = {}
                 for _, v in ipairs(decoded.SkillPriority) do
@@ -1010,6 +1015,8 @@ local function createUI()
     local priorityQueueLabel = nil
     local ownedSkillDropdown = nil
     local blackScreenToggleObj = nil
+    local uiScaleSliderObj = nil
+    local applyResponsiveUiScale = nil
     local lastStatusStr = ""
     local lastVitalsStr = ""
     local lastSessionStr = ""
@@ -1106,19 +1113,79 @@ local function createUI()
             MacLib:SetFolder("GrimwildsAuto")
         end)
 
-        local BASE_W, BASE_H = 720, 500
+        local BASE_W, BASE_H = 868, 650
         local Window = MacLib:Window({
             Title = "Grimwilds Auto",
-            Subtitle = "Full AFK Auto-Play",
+            Subtitle = "Build - AFK Hub | Grimwilds",
             Size = UDim2.fromOffset(BASE_W, BASE_H),
             DragStyle = 1,
+            DisabledWindowControls = {},
             ShowUserInfo = true,
             Keybind = Enum.KeyCode.RightControl,
-            AcrylicBlur = true,
+            AcrylicBlur = false,
         })
         LoadedWindow = Window
 
-        -- Responsive UIScale (Auto-fits Mobile ~82-85% & PC ~42-52%)
+        -- Global Settings Menu (Top-left Globe icon, matching MacLib showcase)
+        pcall(function()
+            Window:GlobalSetting({
+                Name = "UI Blur",
+                Default = false,
+                Callback = function(bool)
+                    Window:SetAcrylicBlurState(bool)
+                end,
+            })
+            Window:GlobalSetting({
+                Name = "Notifications",
+                Default = Window:GetNotificationsState(),
+                Callback = function(bool)
+                    Window:SetNotificationsState(bool)
+                end,
+            })
+            Window:GlobalSetting({
+                Name = "Show User Info",
+                Default = Window:GetUserInfoState(),
+                Callback = function(bool)
+                    Window:SetUserInfoState(bool)
+                end,
+            })
+        end)
+
+        -- Responsive UIScale + User UI Size Multiplier (Never blocks Mobile/Small screens!)
+        applyResponsiveUiScale = function()
+            callWithIdentity(EXECUTOR_IDENTITY, function()
+                local cam = workspace.CurrentCamera
+                if not cam then return end
+                local vp = cam.ViewportSize
+                if vp.X <= 0 or vp.Y <= 0 then return end
+
+                local isCompact = UserInputService.TouchEnabled or vp.X < 1050 or vp.Y < 680
+                local autoScale
+                if isCompact then
+                    -- Compact footprint on Mobile/Tablets (~58% W, ~65% H max so game remains visible around UI)
+                    autoScale = math.clamp(math.min((vp.X * 0.58) / BASE_W, (vp.Y * 0.65) / BASE_H), 0.34, 0.78)
+                else
+                    -- Clean desktop footprint (~46% W, ~58% H max)
+                    autoScale = math.clamp(math.min((vp.X * 0.46) / BASE_W, (vp.Y * 0.58) / BASE_H), 0.55, 1.00)
+                end
+
+                local userMult = math.clamp((tonumber(Config.UiScale) or 100) / 100, 0.50, 1.40)
+                local finalScale = math.clamp(autoScale * userMult, 0.25, 1.25)
+
+                if type(Window.SetScale) == "function" then
+                    pcall(Window.SetScale, Window, finalScale)
+                elseif MainWindowFrame and MainWindowFrame.Parent then
+                    local uiScale = MainWindowFrame:FindFirstChild("BaseUIScale") or MainWindowFrame:FindFirstChildOfClass("UIScale")
+                    if not uiScale then
+                        uiScale = Instance.new("UIScale")
+                        uiScale.Name = "BaseUIScale"
+                        uiScale.Parent = MainWindowFrame
+                    end
+                    uiScale.Scale = finalScale
+                end
+            end)
+        end
+
         task.defer(function()
             callWithIdentity(EXECUTOR_IDENTITY, function()
                 local mainFrame = nil
@@ -1161,35 +1228,7 @@ local function createUI()
                     end
                 end
 
-                if not mainFrame then return end
                 MainWindowFrame = mainFrame
-
-                local uiScale = mainFrame:FindFirstChild("BaseUIScale") or mainFrame:FindFirstChild("ResponsiveScale")
-                if not (uiScale and uiScale:IsA("UIScale")) then
-                    uiScale = Instance.new("UIScale")
-                    uiScale.Name = "ResponsiveScale"
-                    uiScale.Parent = mainFrame
-                end
-
-                local function updateUiScale()
-                    local cam = workspace.CurrentCamera
-                    if not (cam and mainFrame and mainFrame.Parent) then return end
-                    local vp = cam.ViewportSize
-                    if vp.X <= 0 or vp.Y <= 0 then return end
-
-                    local isMobile = UserInputService.TouchEnabled and (vp.X < 1000 or vp.Y < 600)
-                    local scale
-                    if isMobile then
-                        scale = math.clamp(math.min((vp.X * 0.82) / BASE_W, (vp.Y * 0.85) / BASE_H), 0.45, 1.0)
-                    else
-                        scale = math.clamp(math.min((vp.X * 0.42) / BASE_W, (vp.Y * 0.52) / BASE_H), 0.65, 1.15)
-                    end
-                    if type(Window.SetScale) == "function" then
-                        pcall(Window.SetScale, Window, scale)
-                    elseif uiScale and uiScale.Parent then
-                        uiScale.Scale = scale
-                    end
-                end
 
                 local camViewportConn = nil
                 local function bindCurrentCamera()
@@ -1199,10 +1238,10 @@ local function createUI()
                     end
                     local cam = workspace.CurrentCamera
                     if cam then
-                        camViewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateUiScale)
+                        camViewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyResponsiveUiScale)
                         table.insert(Connections, camViewportConn)
                     end
-                    updateUiScale()
+                    applyResponsiveUiScale()
                 end
 
                 bindCurrentCamera()
@@ -1219,12 +1258,12 @@ local function createUI()
 
                     local btn = Instance.new("TextButton")
                     btn.Name = "ToggleBtn"
-                    btn.Size = UDim2.fromOffset(46, 46)
-                    btn.Position = UDim2.new(0, 18, 0.5, -23)
-                    btn.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
-                    btn.BackgroundTransparency = 0.12
+                    btn.Size = UDim2.fromOffset(44, 44)
+                    btn.Position = UDim2.new(0, 16, 0.5, -22)
+                    btn.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+                    btn.BackgroundTransparency = 0.08
                     btn.Font = Enum.Font.GothamBold
-                    btn.TextSize = 15
+                    btn.TextSize = 14
                     btn.TextColor3 = Color3.fromRGB(235, 205, 130)
                     btn.Text = "GW"
                     btn.AutoButtonColor = true
@@ -1236,7 +1275,7 @@ local function createUI()
 
                     local stroke = Instance.new("UIStroke")
                     stroke.Color = Color3.fromRGB(214, 180, 108)
-                    stroke.Thickness = 1.6
+                    stroke.Thickness = 1.5
                     stroke.Parent = btn
 
                     local dragging = false
@@ -1299,50 +1338,55 @@ local function createUI()
             end)
         end)
 
-        local TabGroup = Window:TabGroup()
+        -- Grouped Sidebar Tabs with Distinct Built-in Icons & Clean Dividers
+        local CoreTabGroup = Window:TabGroup()
+        local BuildTabGroup = Window:TabGroup()
+        local SystemTabGroup = Window:TabGroup()
 
-        local MainTab = TabGroup:Tab({
+        local MainTab = CoreTabGroup:Tab({
             Name = "Main",
             Image = "rbxassetid://18821914323",
         })
-        local CombatTab = TabGroup:Tab({
+        local CombatTab = CoreTabGroup:Tab({
             Name = "Combat",
-            Image = "rbxassetid://18821914323",
+            Image = "rbxassetid://73265255323268",
         })
-        local PriorityTab = TabGroup:Tab({
+        local PriorityTab = BuildTabGroup:Tab({
             Name = "Skill Priority",
-            Image = "rbxassetid://18821914323",
+            Image = "rbxassetid://121484455191370",
         })
-        local AdventureTab = TabGroup:Tab({
+        local AdventureTab = BuildTabGroup:Tab({
             Name = "Adventure",
-            Image = "rbxassetid://18821914323",
+            Image = "rbxassetid://108952102602834",
         })
-        local SettingsTab = TabGroup:Tab({
+        local SettingsTab = SystemTabGroup:Tab({
             Name = "Settings",
-            Image = "rbxassetid://18821914323",
+            Image = "rbxassetid://10734950309",
         })
 
         -- ====================================================================
-        -- TAB 1: MAIN
+        -- TAB 1: MAIN (Clean Multi-Card Layout)
         -- ====================================================================
-        local MainLeft = MainTab:Section({ Side = "Left" })
-        local MainRight = MainTab:Section({ Side = "Right" })
+        local MainMasterSec = MainTab:Section({ Side = "Left" })
+        local MainStatsSec = MainTab:Section({ Side = "Left" })
+        local MainPresetSec = MainTab:Section({ Side = "Right" })
+        local MainSessionSec = MainTab:Section({ Side = "Right" })
 
-        MainLeft:Toggle({
-            Name = "Enable Auto-Play (Master)",
+        MainMasterSec:Toggle({
+            Name = "Master Switch",
             Default = Config.Enabled,
             Callback = function(state)
                 Config.Enabled = state
             end,
         }, "Enabled")
 
-        statusLabel = safeCreateLabel(MainLeft, "Status: Initializing...")
-        vitalsLabel = safeCreateLabel(MainLeft, "State: - | Class: - | HP: - | MP: -")
-        sessionLabel = safeCreateLabel(MainLeft, "Session: 0 runs | +0g | 00:00:00")
+        statusLabel = safeCreateLabel(MainStatsSec, "Status: Initializing...")
+        vitalsLabel = safeCreateLabel(MainStatsSec, "State: - | Class: - | HP: - | MP: -")
+        sessionLabel = safeCreateLabel(MainStatsSec, "Session: 0 runs | +0g | 00:00:00")
 
         local FARM_PRESETS = { "Balanced", "Boss Rush", "Gather / Gold", "Safe Survival", "Class Upgrade Rush" }
         local defaultPresetIdx = table.find(FARM_PRESETS, Config.FarmPreset) or 1
-        MainRight:Dropdown({
+        MainPresetSec:Dropdown({
             Name = "Farm Preset",
             Multi = false,
             Required = true,
@@ -1356,7 +1400,7 @@ local function createUI()
             end,
         }, "FarmPreset")
 
-        MainRight:Dropdown({
+        MainPresetSec:Dropdown({
             Name = "Game Speed",
             Multi = false,
             Required = true,
@@ -1368,15 +1412,15 @@ local function createUI()
             end,
         }, "GameSpeed")
 
-        MainRight:Toggle({
-            Name = "Try Continue Saved Run",
+        MainPresetSec:Toggle({
+            Name = "Continue Saved Run",
             Default = Config.TryContinueSavedRun,
             Callback = function(state)
                 Config.TryContinueSavedRun = state
             end,
         }, "TryContinueSavedRun")
 
-        MainRight:Toggle({
+        MainSessionSec:Toggle({
             Name = "Auto Start Lobby",
             Default = Config.AutoStartLobby,
             Callback = function(state)
@@ -1384,7 +1428,7 @@ local function createUI()
             end,
         }, "AutoStartLobby")
 
-        MainRight:Toggle({
+        MainSessionSec:Toggle({
             Name = "Auto Play Again",
             Default = Config.AutoPlayAgain,
             Callback = function(state)
@@ -1392,16 +1436,16 @@ local function createUI()
             end,
         }, "AutoPlayAgain")
 
-        MainRight:Toggle({
-            Name = "Auto Recover Teleport",
+        MainSessionSec:Toggle({
+            Name = "Recover Teleport",
             Default = Config.AutoRecoverTeleport,
             Callback = function(state)
                 Config.AutoRecoverTeleport = state
             end,
         }, "AutoRecoverTeleport")
 
-        MainRight:Toggle({
-            Name = "Auto Rejoin on Kick / Disconnect",
+        MainSessionSec:Toggle({
+            Name = "Rejoin on Kick",
             Default = Config.AutoRejoinOnKick,
             Callback = function(state)
                 Config.AutoRejoinOnKick = state
@@ -1409,12 +1453,14 @@ local function createUI()
         }, "AutoRejoinOnKick")
 
         -- ====================================================================
-        -- TAB 2: COMBAT
+        -- TAB 2: COMBAT (4 Bite-Sized Cards, Percent Slider, Zero Truncation)
         -- ====================================================================
-        local CombatLeft = CombatTab:Section({ Side = "Left" })
-        local CombatRight = CombatTab:Section({ Side = "Right" })
+        local CombatCoreSec = CombatTab:Section({ Side = "Left" })
+        local CombatQteSec = CombatTab:Section({ Side = "Left" })
+        local CombatTechSec = CombatTab:Section({ Side = "Right" })
+        local CombatDefSec = CombatTab:Section({ Side = "Right" })
 
-        CombatLeft:Toggle({
+        CombatCoreSec:Toggle({
             Name = "Auto Attack",
             Default = Config.AutoAttack,
             Callback = function(state)
@@ -1422,7 +1468,7 @@ local function createUI()
             end,
         }, "AutoAttack")
 
-        CombatLeft:Dropdown({
+        CombatCoreSec:Dropdown({
             Name = "Target Priority",
             Multi = false,
             Required = true,
@@ -1434,90 +1480,43 @@ local function createUI()
             end,
         }, "TargetPriority")
 
-        CombatLeft:Toggle({
-            Name = "Prioritize Lethal (1-Hit Kill)",
+        CombatCoreSec:Toggle({
+            Name = "Prioritize Lethal",
             Default = Config.PrioritizeLethal,
             Callback = function(state)
                 Config.PrioritizeLethal = state
             end,
         }, "PrioritizeLethal")
 
-        CombatLeft:Slider({
-            Name = "Combat Heal Threshold (%)",
+        CombatCoreSec:Slider({
+            Name = "Heal Threshold",
             Default = math.clamp(math.round(Config.CombatHealThreshold * 100), 10, 90),
-            Minimum = 10,
-            Maximum = 90,
+            Minimum = 0,
+            Maximum = 100,
+            DisplayMethod = "Percent",
             Precision = 0,
             Callback = function(val)
                 Config.CombatHealThreshold = math.clamp((tonumber(val) or 45) / 100, 0.10, 0.90)
             end,
         }, "CombatHealThreshold")
 
-        CombatLeft:Toggle({
-            Name = "Auto Summon Boss / Doors",
+        CombatQteSec:Toggle({
+            Name = "Auto Summon Boss",
             Default = Config.AutoSummonBoss,
             Callback = function(state)
                 Config.AutoSummonBoss = state
             end,
         }, "AutoSummonBoss")
 
-        CombatLeft:Toggle({
-            Name = "Auto Minigame (All QTE/Stealth/Riddles)",
+        CombatQteSec:Toggle({
+            Name = "Auto Minigames",
             Default = Config.AutoMinigame,
             Callback = function(state)
                 Config.AutoMinigame = state
             end,
         }, "AutoMinigame")
 
-        CombatRight:Toggle({
-            Name = "Use Wizard Overcharge",
-            Default = Config.UseOvercharge,
-            Callback = function(state)
-                Config.UseOvercharge = state
-            end,
-        }, "UseOvercharge")
-
-        CombatRight:Toggle({
-            Name = "Use Gear Skills",
-            Default = Config.UseGearSkills,
-            Callback = function(state)
-                Config.UseGearSkills = state
-            end,
-        }, "UseGearSkills")
-
-        CombatRight:Toggle({
-            Name = "Use Special Skills (Picks/Volleys)",
-            Default = Config.UseSpecialSkills,
-            Callback = function(state)
-                Config.UseSpecialSkills = state
-            end,
-        }, "UseSpecialSkills")
-
-        CombatRight:Toggle({
-            Name = "Auto Use Potions",
-            Default = Config.AutoUsePotions,
-            Callback = function(state)
-                Config.AutoUsePotions = state
-            end,
-        }, "AutoUsePotions")
-
-        CombatRight:Toggle({
-            Name = "Auto Guard / Focus Fallback",
-            Default = Config.AutoGuard,
-            Callback = function(state)
-                Config.AutoGuard = state
-            end,
-        }, "AutoGuard")
-
-        CombatRight:Toggle({
-            Name = "Queue Out Of Turn",
-            Default = Config.QueueOutOfTurn,
-            Callback = function(state)
-                Config.QueueOutOfTurn = state
-            end,
-        }, "QueueOutOfTurn")
-
-        CombatRight:Toggle({
+        CombatQteSec:Toggle({
             Name = "Auto Struggle QTE",
             Default = Config.AutoStruggleQTE,
             Callback = function(state)
@@ -1525,8 +1524,56 @@ local function createUI()
             end,
         }, "AutoStruggleQTE")
 
-        CombatRight:Toggle({
-            Name = "Humanized Action Delay (0.12-0.35s)",
+        CombatTechSec:Toggle({
+            Name = "Wizard Overcharge",
+            Default = Config.UseOvercharge,
+            Callback = function(state)
+                Config.UseOvercharge = state
+            end,
+        }, "UseOvercharge")
+
+        CombatTechSec:Toggle({
+            Name = "Use Gear Skills",
+            Default = Config.UseGearSkills,
+            Callback = function(state)
+                Config.UseGearSkills = state
+            end,
+        }, "UseGearSkills")
+
+        CombatTechSec:Toggle({
+            Name = "Special Skills",
+            Default = Config.UseSpecialSkills,
+            Callback = function(state)
+                Config.UseSpecialSkills = state
+            end,
+        }, "UseSpecialSkills")
+
+        CombatTechSec:Toggle({
+            Name = "Auto Use Potions",
+            Default = Config.AutoUsePotions,
+            Callback = function(state)
+                Config.AutoUsePotions = state
+            end,
+        }, "AutoUsePotions")
+
+        CombatDefSec:Toggle({
+            Name = "Auto Guard",
+            Default = Config.AutoGuard,
+            Callback = function(state)
+                Config.AutoGuard = state
+            end,
+        }, "AutoGuard")
+
+        CombatDefSec:Toggle({
+            Name = "Queue Out of Turn",
+            Default = Config.QueueOutOfTurn,
+            Callback = function(state)
+                Config.QueueOutOfTurn = state
+            end,
+        }, "QueueOutOfTurn")
+
+        CombatDefSec:Toggle({
+            Name = "Humanized Delay",
             Default = Config.HumanizedDelay,
             Callback = function(state)
                 Config.HumanizedDelay = state
@@ -1534,28 +1581,29 @@ local function createUI()
         }, "HumanizedDelay")
 
         -- ====================================================================
-        -- TAB 3: SKILL PRIORITY (DYNAMIC OWNED SKILL LIST)
+        -- TAB 3: SKILL PRIORITY (Dynamic Owned Skill List)
         -- ====================================================================
-        local PrioLeft = PriorityTab:Section({ Side = "Left" })
+        local PrioModeSec = PriorityTab:Section({ Side = "Left" })
+        local PrioPickSec = PriorityTab:Section({ Side = "Left" })
         local PrioRight = PriorityTab:Section({ Side = "Right" })
 
-        PrioLeft:Toggle({
-            Name = "Use Custom Skill Priority",
+        PrioModeSec:Toggle({
+            Name = "Custom Priority",
             Default = Config.UseSkillPriority,
             Callback = function(state)
                 Config.UseSkillPriority = state
             end,
         }, "UseSkillPriority")
 
-        PrioLeft:Toggle({
-            Name = "Heal Before Priority",
+        PrioModeSec:Toggle({
+            Name = "Heal First",
             Default = Config.HealBeforePriority,
             Callback = function(state)
                 Config.HealBeforePriority = state
             end,
         }, "HealBeforePriority")
 
-        ownedSkillDropdown = PrioLeft:Dropdown({
+        ownedSkillDropdown = PrioPickSec:Dropdown({
             Name = "Owned Skills",
             Multi = false,
             Required = false,
@@ -1566,8 +1614,8 @@ local function createUI()
             end,
         })
 
-        PrioLeft:Button({
-            Name = "Add Selected to Priority",
+        PrioPickSec:Button({
+            Name = "Add to Queue",
             Callback = function()
                 local actId = parseActionIdFromOption(SkillBridge.SelectedDropdownOption)
                 if not actId then return end
@@ -1585,8 +1633,8 @@ local function createUI()
             end,
         })
 
-        PrioLeft:Button({
-            Name = "Refresh Owned Skills",
+        PrioPickSec:Button({
+            Name = "Scan Skills",
             Callback = function()
                 if type(SkillBridge.ScanOwnedSkills) == "function" then
                     local list = SkillBridge.ScanOwnedSkills()
@@ -1600,7 +1648,7 @@ local function createUI()
         refreshQueueDisplay()
 
         PrioRight:Button({
-            Name = "Move Last Up",
+            Name = "Move Selected Up",
             Callback = function()
                 local n = #Config.SkillPriority
                 if n < 2 then return end
@@ -1645,29 +1693,33 @@ local function createUI()
         })
 
         -- ====================================================================
-        -- TAB 4: ADVENTURE
+        -- TAB 4: ADVENTURE (6 Focused Cards: Move, Visuals, Camp, Vote, Order, Draft)
         -- ====================================================================
-        local AdvLeft = AdventureTab:Section({ Side = "Left" })
-        local AdvRight = AdventureTab:Section({ Side = "Right" })
+        local AdvMoveSec = AdventureTab:Section({ Side = "Left" })
+        local AdvVisSec = AdventureTab:Section({ Side = "Left" })
+        local AdvCampSec = AdventureTab:Section({ Side = "Left" })
+        local AdvVoteSec = AdventureTab:Section({ Side = "Right" })
+        local AdvOrderSec = AdventureTab:Section({ Side = "Right" })
+        local AdvDraftSec = AdventureTab:Section({ Side = "Right" })
 
-        AdvLeft:Toggle({
-            Name = "Instant Remote Prompts (No Tween)",
+        AdvMoveSec:Toggle({
+            Name = "Remote Prompts",
             Default = Config.InstantRemotePrompts,
             Callback = function(state)
                 Config.InstantRemotePrompts = state
             end,
         }, "InstantRemotePrompts")
 
-        AdvLeft:Toggle({
-            Name = "Click-to-Move Walk Fallback",
+        AdvMoveSec:Toggle({
+            Name = "Click-to-Move",
             Default = Config.ClickToMoveFallback,
             Callback = function(state)
                 Config.ClickToMoveFallback = state
             end,
         }, "ClickToMoveFallback")
 
-        AdvLeft:Toggle({
-            Name = "Auto Sprint When Walking",
+        AdvMoveSec:Toggle({
+            Name = "Auto Sprint",
             Default = Config.AutoSprint,
             Callback = function(state)
                 Config.AutoSprint = state
@@ -1677,8 +1729,28 @@ local function createUI()
             end,
         }, "AutoSprint")
 
-        AdvLeft:Toggle({
-            Name = "Fullbright (No Cave Darkness)",
+        AdvMoveSec:Toggle({
+            Name = "Auto Gather",
+            Default = Config.AutoGather,
+            Callback = function(state)
+                Config.AutoGather = state
+            end,
+        }, "AutoGather")
+
+        AdvMoveSec:Slider({
+            Name = "Flee Gather Stage",
+            Default = math.clamp(math.round(Config.FleeGatherAtStage), 1, 3),
+            Minimum = 1,
+            Maximum = 3,
+            DisplayMethod = "Round",
+            Precision = 0,
+            Callback = function(val)
+                Config.FleeGatherAtStage = math.clamp(math.round(tonumber(val) or 3), 1, 3)
+            end,
+        }, "FleeGatherAtStage")
+
+        AdvVisSec:Toggle({
+            Name = "Fullbright",
             Default = Config.Fullbright,
             Callback = function(state)
                 Config.Fullbright = state
@@ -1686,8 +1758,8 @@ local function createUI()
             end,
         }, "Fullbright")
 
-        AdvLeft:Toggle({
-            Name = "Cave ESP (Loot / Trap Forage / Doors)",
+        AdvVisSec:Toggle({
+            Name = "Cave ESP",
             Default = Config.DungeonEsp,
             Callback = function(state)
                 Config.DungeonEsp = state
@@ -1697,7 +1769,7 @@ local function createUI()
             end,
         }, "DungeonEsp")
 
-        AdvLeft:Toggle({
+        AdvCampSec:Toggle({
             Name = "Auto Craft Gear",
             Default = Config.AutoCraftGear,
             Callback = function(state)
@@ -1705,15 +1777,15 @@ local function createUI()
             end,
         }, "AutoCraftGear")
 
-        AdvLeft:Toggle({
-            Name = "Auto Craft Consumables",
+        AdvCampSec:Toggle({
+            Name = "Craft Consumables",
             Default = Config.AutoCraftConsumables,
             Callback = function(state)
                 Config.AutoCraftConsumables = state
             end,
         }, "AutoCraftConsumables")
 
-        AdvLeft:Toggle({
+        AdvCampSec:Toggle({
             Name = "Auto Equip Gear",
             Default = Config.AutoEquipGear,
             Callback = function(state)
@@ -1721,15 +1793,15 @@ local function createUI()
             end,
         }, "AutoEquipGear")
 
-        AdvLeft:Toggle({
-            Name = "Auto Awaken Gear (Tier III+)",
+        AdvCampSec:Toggle({
+            Name = "Auto Awaken",
             Default = Config.AutoAwakenGear,
             Callback = function(state)
                 Config.AutoAwakenGear = state
             end,
         }, "AutoAwakenGear")
 
-        AdvLeft:Toggle({
+        AdvCampSec:Toggle({
             Name = "Auto Eat Meals",
             Default = Config.AutoEatMeals,
             Callback = function(state)
@@ -1737,7 +1809,7 @@ local function createUI()
             end,
         }, "AutoEatMeals")
 
-        AdvLeft:Toggle({
+        AdvCampSec:Toggle({
             Name = "Auto Spend Stats",
             Default = Config.AutoSpendStats,
             Callback = function(state)
@@ -1745,7 +1817,7 @@ local function createUI()
             end,
         }, "AutoSpendStats")
 
-        AdvLeft:Toggle({
+        AdvCampSec:Toggle({
             Name = "Auto Camp Ready",
             Default = Config.AutoCampReady,
             Callback = function(state)
@@ -1753,19 +1825,36 @@ local function createUI()
             end,
         }, "AutoCampReady")
 
-        AdvLeft:Slider({
-            Name = "Camp Heal Threshold (%)",
+        AdvCampSec:Slider({
+            Name = "Camp Heal HP",
             Default = math.clamp(math.round(Config.CampHealThreshold * 100), 20, 95),
-            Minimum = 20,
-            Maximum = 95,
+            Minimum = 0,
+            Maximum = 100,
+            DisplayMethod = "Percent",
             Precision = 0,
             Callback = function(val)
                 Config.CampHealThreshold = math.clamp((tonumber(val) or 70) / 100, 0.20, 0.95)
             end,
         }, "CampHealThreshold")
 
-        AdvRight:Toggle({
-            Name = "Prioritize Subclass Paths",
+        AdvVoteSec:Toggle({
+            Name = "Auto Vote Paths",
+            Default = Config.AutoVotePaths,
+            Callback = function(state)
+                Config.AutoVotePaths = state
+            end,
+        }, "AutoVotePaths")
+
+        AdvVoteSec:Toggle({
+            Name = "Auto Vote Events",
+            Default = Config.AutoVoteEvents,
+            Callback = function(state)
+                Config.AutoVoteEvents = state
+            end,
+        }, "AutoVoteEvents")
+
+        AdvVoteSec:Toggle({
+            Name = "Subclass Priority",
             Default = Config.PrioritizeSubclass,
             Callback = function(state)
                 Config.PrioritizeSubclass = state
@@ -1774,15 +1863,39 @@ local function createUI()
             end,
         }, "PrioritizeSubclass")
 
-        AdvRight:Toggle({
-            Name = "Auto Class Upgrade / Trials",
+        AdvVoteSec:Toggle({
+            Name = "Class Trials",
             Default = Config.AutoClassUpgrade,
             Callback = function(state)
                 Config.AutoClassUpgrade = state
             end,
         }, "AutoClassUpgrade")
 
-        -- Customizable Path-Voting Priority Order Controls
+        AdvVoteSec:Slider({
+            Name = "Camp Path HP",
+            Default = math.clamp(math.round(Config.CampPathThreshold * 100), 20, 90),
+            Minimum = 0,
+            Maximum = 100,
+            DisplayMethod = "Percent",
+            Precision = 0,
+            Callback = function(val)
+                Config.CampPathThreshold = math.clamp((tonumber(val) or 60) / 100, 0.20, 0.90)
+            end,
+        }, "CampPathThreshold")
+
+        AdvVoteSec:Slider({
+            Name = "Avoid Boss HP",
+            Default = math.clamp(math.round(Config.AvoidBossThreshold * 100), 20, 95),
+            Minimum = 0,
+            Maximum = 100,
+            DisplayMethod = "Percent",
+            Precision = 0,
+            Callback = function(val)
+                Config.AvoidBossThreshold = math.clamp((tonumber(val) or 65) / 100, 0.20, 0.95)
+            end,
+        }, "AvoidBossThreshold")
+
+        -- Customizable Path-Voting Priority Order Card
         local selectedPathType = DEFAULT_PATH_PRIORITY[1]
         local pathPriorityLabel = nil
         local function refreshPathPriorityDisplay()
@@ -1792,14 +1905,14 @@ local function createUI()
                 local mark = (rType == selectedPathType) and ("[" .. rType .. "]") or rType
                 table.insert(parts, string.format("%d.%s", idx, mark))
             end
-            safeUpdateLabel(pathPriorityLabel, "Path Order: " .. table.concat(parts, " > "))
+            safeUpdateLabel(pathPriorityLabel, table.concat(parts, " > "))
         end
 
-        pathPriorityLabel = safeCreateLabel(AdvRight, "Path Order: Loading...")
+        pathPriorityLabel = safeCreateLabel(AdvOrderSec, "Loading...")
         refreshPathPriorityDisplay()
 
-        AdvRight:Dropdown({
-            Name = "Select Path Type to Reorder",
+        AdvOrderSec:Dropdown({
+            Name = "Reorder Path",
             Multi = false,
             Required = true,
             Options = DEFAULT_PATH_PRIORITY,
@@ -1813,8 +1926,8 @@ local function createUI()
             end,
         })
 
-        AdvRight:Button({
-            Name = "Move Path Type Up",
+        AdvOrderSec:Button({
+            Name = "Move Path Up",
             Callback = function()
                 Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
                 local idx = table.find(Config.PathPriority, selectedPathType)
@@ -1827,8 +1940,8 @@ local function createUI()
             end,
         })
 
-        AdvRight:Button({
-            Name = "Move Path Type Down",
+        AdvOrderSec:Button({
+            Name = "Move Path Down",
             Callback = function()
                 Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
                 local idx = table.find(Config.PathPriority, selectedPathType)
@@ -1841,8 +1954,8 @@ local function createUI()
             end,
         })
 
-        AdvRight:Button({
-            Name = "Reset Default Path Priority",
+        AdvOrderSec:Button({
+            Name = "Reset Path Order",
             Callback = function()
                 Config.PathPriority = table.clone(DEFAULT_PATH_PRIORITY)
                 saveCustomListsJson()
@@ -1850,31 +1963,31 @@ local function createUI()
             end,
         })
 
-        AdvRight:Toggle({
-            Name = "Auto Bounty Accept",
+        AdvDraftSec:Toggle({
+            Name = "Accept Bounties",
             Default = Config.AutoBountyAccept,
             Callback = function(state)
                 Config.AutoBountyAccept = state
             end,
         }, "AutoBountyAccept")
 
-        AdvRight:Toggle({
-            Name = "Auto Bounty Claim",
+        AdvDraftSec:Toggle({
+            Name = "Claim Bounties",
             Default = Config.AutoBountyClaim,
             Callback = function(state)
                 Config.AutoBountyClaim = state
             end,
         }, "AutoBountyClaim")
 
-        AdvRight:Toggle({
-            Name = "Auto Trader (Sell Junk & Buy Pots)",
+        AdvDraftSec:Toggle({
+            Name = "Auto Trader",
             Default = Config.AutoTrader,
             Callback = function(state)
                 Config.AutoTrader = state
             end,
         }, "AutoTrader")
 
-        AdvRight:Toggle({
+        AdvDraftSec:Toggle({
             Name = "Auto Boon Pick",
             Default = Config.AutoBoonPick,
             Callback = function(state)
@@ -1882,8 +1995,8 @@ local function createUI()
             end,
         }, "AutoBoonPick")
 
-        AdvRight:Toggle({
-            Name = "Auto Reroll Bad Boons",
+        AdvDraftSec:Toggle({
+            Name = "Reroll Weak Boons",
             Default = Config.AutoRerollBadBoons,
             Callback = function(state)
                 Config.AutoRerollBadBoons = state
@@ -1891,9 +2004,9 @@ local function createUI()
         }, "AutoRerollBadBoons")
 
         pcall(function()
-            AdvRight:Input({
-                Name = "Boon Whitelist (+500, CSV)",
-                Placeholder = "lifesteal, crit, momentum...",
+            AdvDraftSec:Input({
+                Name = "Whitelist",
+                Placeholder = "lifesteal, crit...",
                 AcceptedCharacters = "All",
                 Default = tostring(Config.BoonWhitelist or ""),
                 Callback = function(text)
@@ -1906,8 +2019,8 @@ local function createUI()
                 end,
             }, "BoonWhitelist")
 
-            AdvRight:Input({
-                Name = "Boon Blacklist (-500, CSV)",
+            AdvDraftSec:Input({
+                Name = "Blacklist",
                 Placeholder = "bargain, glass...",
                 AcceptedCharacters = "All",
                 Default = tostring(Config.BoonBlacklist or ""),
@@ -1922,7 +2035,7 @@ local function createUI()
             }, "BoonBlacklist")
         end)
 
-        AdvRight:Toggle({
+        AdvDraftSec:Toggle({
             Name = "Auto Take Relic",
             Default = Config.AutoTakeRelic,
             Callback = function(state)
@@ -1930,8 +2043,8 @@ local function createUI()
             end,
         }, "AutoTakeRelic")
 
-        AdvRight:Dropdown({
-            Name = "Bargain Choice",
+        AdvDraftSec:Dropdown({
+            Name = "Wicker Bargain",
             Multi = false,
             Required = true,
             Options = { "Refuse", "Sell" },
@@ -1942,70 +2055,45 @@ local function createUI()
             end,
         }, "BargainChoice")
 
-        AdvRight:Toggle({
-            Name = "Auto Vote Paths",
-            Default = Config.AutoVotePaths,
-            Callback = function(state)
-                Config.AutoVotePaths = state
-            end,
-        }, "AutoVotePaths")
-
-        AdvRight:Toggle({
-            Name = "Auto Vote Events (2D & 3D)",
-            Default = Config.AutoVoteEvents,
-            Callback = function(state)
-                Config.AutoVoteEvents = state
-            end,
-        }, "AutoVoteEvents")
-
-        AdvRight:Toggle({
-            Name = "Auto Gather & Mine",
-            Default = Config.AutoGather,
-            Callback = function(state)
-                Config.AutoGather = state
-            end,
-        }, "AutoGather")
-
-        AdvRight:Slider({
-            Name = "Camp Path Threshold (%)",
-            Default = math.clamp(math.round(Config.CampPathThreshold * 100), 20, 90),
-            Minimum = 20,
-            Maximum = 90,
-            Precision = 0,
-            Callback = function(val)
-                Config.CampPathThreshold = math.clamp((tonumber(val) or 60) / 100, 0.20, 0.90)
-            end,
-        }, "CampPathThreshold")
-
-        AdvRight:Slider({
-            Name = "Avoid Boss Threshold (%)",
-            Default = math.clamp(math.round(Config.AvoidBossThreshold * 100), 20, 95),
-            Minimum = 20,
-            Maximum = 95,
-            Precision = 0,
-            Callback = function(val)
-                Config.AvoidBossThreshold = math.clamp((tonumber(val) or 65) / 100, 0.20, 0.95)
-            end,
-        }, "AvoidBossThreshold")
-
-        AdvRight:Slider({
-            Name = "Flee Gather At Stage",
-            Default = math.clamp(math.round(Config.FleeGatherAtStage), 1, 3),
-            Minimum = 1,
-            Maximum = 3,
-            Precision = 0,
-            Callback = function(val)
-                Config.FleeGatherAtStage = math.clamp(math.round(tonumber(val) or 3), 1, 3)
-            end,
-        }, "FleeGatherAtStage")
-
         -- ====================================================================
-        -- TAB 5: SETTINGS
+        -- TAB 5: SETTINGS (UI Size Control, Timing, AFK Performance & Webhook)
         -- ====================================================================
-        local SetLeft = SettingsTab:Section({ Side = "Left" })
+        local SetDisplaySec = SettingsTab:Section({ Side = "Left" })
+        local SetAfkSec = SettingsTab:Section({ Side = "Left" })
+        local SetWebhookSec = SettingsTab:Section({ Side = "Left" })
 
-        SetLeft:Slider({
-            Name = "Loop Interval (s)",
+        uiScaleSliderObj = SetDisplaySec:Slider({
+            Name = "UI Size",
+            Default = math.clamp(math.round(tonumber(Config.UiScale) or 100), 50, 140),
+            Minimum = 50,
+            Maximum = 140,
+            DisplayMethod = "Round",
+            Precision = 0,
+            Callback = function(val)
+                Config.UiScale = math.clamp(math.round(tonumber(val) or 100), 50, 140)
+                if type(applyResponsiveUiScale) == "function" then
+                    applyResponsiveUiScale()
+                end
+                saveCustomListsJson()
+            end,
+        }, "UiScale")
+
+        SetDisplaySec:Button({
+            Name = "Reset UI Size",
+            Callback = function()
+                Config.UiScale = 100
+                if uiScaleSliderObj and type(uiScaleSliderObj.UpdateValue) == "function" then
+                    pcall(uiScaleSliderObj.UpdateValue, uiScaleSliderObj, 100)
+                end
+                if type(applyResponsiveUiScale) == "function" then
+                    applyResponsiveUiScale()
+                end
+                saveCustomListsJson()
+            end,
+        })
+
+        SetDisplaySec:Slider({
+            Name = "Loop Interval",
             Default = math.clamp(Config.LoopInterval, 0.1, 1.0),
             Minimum = 0.1,
             Maximum = 1.0,
@@ -2015,8 +2103,8 @@ local function createUI()
             end,
         }, "LoopInterval")
 
-        SetLeft:Slider({
-            Name = "Prompt Cooldown (s)",
+        SetDisplaySec:Slider({
+            Name = "Prompt Cooldown",
             Default = math.clamp(tonumber(Config.PromptCooldown) or 0.45, 0.15, 2.50),
             Minimum = 0.15,
             Maximum = 2.50,
@@ -2026,14 +2114,8 @@ local function createUI()
             end,
         }, "PromptCooldown")
 
-        -- 24/7 AFK Performance & Reinject Section
-        local SetAfk = SettingsTab:Section({ Side = "Left" })
-        pcall(function()
-            SetAfk:Header({ Text = "24/7 AFK & Performance" })
-        end)
-
-        SetAfk:Toggle({
-            Name = "FPS Boost (Potato Mode)",
+        SetAfkSec:Toggle({
+            Name = "FPS Boost",
             Default = Config.FpsBoost,
             Callback = function(state)
                 Config.FpsBoost = state
@@ -2041,11 +2123,12 @@ local function createUI()
             end,
         }, "FpsBoost")
 
-        SetAfk:Slider({
+        SetAfkSec:Slider({
             Name = "FPS Cap",
             Default = math.clamp(math.round(tonumber(Config.FpsCap) or 60), 15, 60),
             Minimum = 15,
             Maximum = 60,
+            DisplayMethod = "Round",
             Precision = 0,
             Callback = function(val)
                 Config.FpsCap = math.clamp(math.round(tonumber(val) or 60), 15, 60)
@@ -2053,8 +2136,8 @@ local function createUI()
             end,
         }, "FpsCap")
 
-        blackScreenToggleObj = SetAfk:Toggle({
-            Name = "Black Screen AFK (Disable 3D)",
+        blackScreenToggleObj = SetAfkSec:Toggle({
+            Name = "Black Screen AFK",
             Default = Config.BlackScreenAfk,
             Callback = function(state)
                 Config.BlackScreenAfk = state
@@ -2069,9 +2152,9 @@ local function createUI()
         end
 
         pcall(function()
-            SetAfk:Input({
-                Name = "Auto-Reinject Script URL",
-                Placeholder = "https://raw.githubusercontent.com/.../main.lua",
+            SetAfkSec:Input({
+                Name = "Reinject URL",
+                Placeholder = "https://...",
                 AcceptedCharacters = "All",
                 Default = tostring(Config.AutoReinjectUrl or ""),
                 Callback = function(text)
@@ -2085,14 +2168,8 @@ local function createUI()
             }, "AutoReinjectUrl")
         end)
 
-        -- Discord Webhook Controls
-        local SetWebhook = SettingsTab:Section({ Side = "Left" })
-        pcall(function()
-            SetWebhook:Header({ Text = "Discord Webhook" })
-        end)
-
-        SetWebhook:Toggle({
-            Name = "Enable Discord Webhook",
+        SetWebhookSec:Toggle({
+            Name = "Discord Webhook",
             Default = Config.WebhookEnabled,
             Callback = function(state)
                 Config.WebhookEnabled = state
@@ -2100,9 +2177,9 @@ local function createUI()
         }, "WebhookEnabled")
 
         pcall(function()
-            SetWebhook:Input({
-                Name = "Discord Webhook URL",
-                Placeholder = "https://discord.com/api/webhooks/...",
+            SetWebhookSec:Input({
+                Name = "Webhook URL",
+                Placeholder = "https://discord...",
                 AcceptedCharacters = "All",
                 Default = tostring(Config.WebhookUrl or ""),
                 Callback = function(text)
@@ -2113,9 +2190,9 @@ local function createUI()
                 end,
             }, "WebhookUrl")
 
-            SetWebhook:Input({
-                Name = "Discord Ping User ID (Optional)",
-                Placeholder = "123456789012345678",
+            SetWebhookSec:Input({
+                Name = "Ping User ID",
+                Placeholder = "123456789...",
                 AcceptedCharacters = "Numeric",
                 Default = tostring(Config.WebhookPingUserId or ""),
                 Callback = function(text)
@@ -2127,8 +2204,8 @@ local function createUI()
             }, "WebhookPingUserId")
         end)
 
-        SetWebhook:Toggle({
-            Name = "Hourly AFK Summary",
+        SetWebhookSec:Toggle({
+            Name = "Hourly Summary",
             Default = Config.WebhookHourlySummary,
             Callback = function(state)
                 Config.WebhookHourlySummary = state
@@ -2138,31 +2215,31 @@ local function createUI()
             end,
         }, "WebhookHourlySummary")
 
-        SetWebhook:Toggle({
-            Name = "Notify on Run End",
+        SetWebhookSec:Toggle({
+            Name = "Notify Run End",
             Default = Config.WebhookNotifyRunEnd,
             Callback = function(state)
                 Config.WebhookNotifyRunEnd = state
             end,
         }, "WebhookNotifyRunEnd")
 
-        SetWebhook:Toggle({
-            Name = "Notify on Boss / Relic / Upgrade",
+        SetWebhookSec:Toggle({
+            Name = "Notify Rare Drops",
             Default = Config.WebhookNotifyRare,
             Callback = function(state)
                 Config.WebhookNotifyRare = state
             end,
         }, "WebhookNotifyRare")
 
-        SetWebhook:Toggle({
-            Name = "Notify on Errors",
+        SetWebhookSec:Toggle({
+            Name = "Notify Errors",
             Default = Config.WebhookNotifyErrors,
             Callback = function(state)
                 Config.WebhookNotifyErrors = state
             end,
         }, "WebhookNotifyErrors")
 
-        SetWebhook:Button({
+        SetWebhookSec:Button({
             Name = "Test Webhook",
             Callback = function()
                 local function notify(ok, info)
