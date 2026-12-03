@@ -6,13 +6,15 @@
 --   Main Dungeon: Place 80862109700822
 -- ============================================================================
 
-local TeleportService = game:GetService("TeleportService")
-local UserInputService = game:GetService("UserInputService") -- เพิ่มบรรทัดนี้
-local VirtualUser = game:GetService("VirtualUser")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
 local PathfindingService = game:GetService("PathfindingService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
 local VirtualUser = game:GetService("VirtualUser")
 local okVIM, VirtualInputManager = pcall(game.GetService, game, "VirtualInputManager")
 if not okVIM then
@@ -37,14 +39,42 @@ if type(env.GrimwildsAutoCleanup) == "function" then
     pcall(env.GrimwildsAutoCleanup)
 end
 
+local DEFAULT_PATH_PRIORITY = { "Subclass", "Camp", "Event", "Gather", "Fight", "Boss", "Veiled" }
+
+local function normalizePathPriorityList(rawList)
+    local out = {}
+    local seen = {}
+    local validSet = {}
+    for _, name in ipairs(DEFAULT_PATH_PRIORITY) do
+        validSet[name] = true
+    end
+    if type(rawList) == "table" then
+        for _, v in ipairs(rawList) do
+            if type(v) == "string" and validSet[v] and not seen[v] then
+                seen[v] = true
+                table.insert(out, v)
+            end
+        end
+    end
+    for _, name in ipairs(DEFAULT_PATH_PRIORITY) do
+        if not seen[name] then
+            seen[name] = true
+            table.insert(out, name)
+        end
+    end
+    return out
+end
+
 local DEFAULT_CONFIG = {
     -- Tab 1: Main
     Enabled = true,
     GameSpeed = 2,                  -- 1 or 2
+    FarmPreset = "Balanced",        -- "Balanced", "Boss Rush", "Gather / Gold", "Safe Survival", "Class Upgrade Rush"
     TryContinueSavedRun = true,
     AutoStartLobby = true,
     AutoPlayAgain = true,
     AutoRecoverTeleport = true,
+    AutoRejoinOnKick = true,
 
     -- Tab 2: Combat
     AutoAttack = true,
@@ -60,17 +90,22 @@ local DEFAULT_CONFIG = {
     AutoGuard = true,
     QueueOutOfTurn = false,
     AutoStruggleQTE = true,
+    HumanizedDelay = false,         -- Optional 0.12s - 0.35s randomized delay before actions
 
     -- Tab 3: Custom Skill Priority
     UseSkillPriority = false,
     HealBeforePriority = true,
     SkillPriority = {},             -- Ordered array of action IDs (#1 runs first)
 
-    -- Tab 4: Adventure (Camp, Craft, Awaken, Trader, Bounty, Drafts, Voting, Gather)
+    -- Tab 4: Adventure (Camp, Craft, Awaken, Trader, Bounty, Drafts, Voting, Gather, Visuals)
     InstantRemotePrompts = true,
     ClickToMoveFallback = true,
     AutoSprint = true,
+    PrioritizeSubclass = true,
     AutoClassUpgrade = true,
+    PathPriority = { "Subclass", "Camp", "Event", "Gather", "Fight", "Boss", "Veiled" },
+    Fullbright = false,
+    DungeonEsp = false,
     AutoCraftGear = true,
     AutoCraftConsumables = true,
     AutoEquipGear = true,
@@ -84,6 +119,8 @@ local DEFAULT_CONFIG = {
     AutoTrader = true,
     AutoBoonPick = true,
     AutoRerollBadBoons = true,
+    BoonWhitelist = "",             -- Comma-separated keywords (+500 score)
+    BoonBlacklist = "",             -- Comma-separated keywords (-500 score)
     AutoTakeRelic = true,
     BargainChoice = "Refuse",       -- "Refuse" or "Sell"
     AutoVotePaths = true,
@@ -93,12 +130,18 @@ local DEFAULT_CONFIG = {
     AvoidBossThreshold = 0.65,      -- 0.20 .. 0.95
     FleeGatherAtStage = 3,          -- 1 .. 3
 
-    -- Tab 5: Settings
+    -- Tab 5: Settings & 24/7 AFK
+    FpsBoost = false,
+    FpsCap = 60,                    -- 15 .. 60
+    BlackScreenAfk = false,
+    AutoReinjectUrl = "",
     WebhookEnabled = false,
     WebhookUrl = "",
+    WebhookPingUserId = "",
+    WebhookHourlySummary = false,
     WebhookNotifyRunEnd = true,
     WebhookNotifyRare = true,       -- Relics, Legendary Boons, Class Upgrades, Boss Fights
-    WebhookNotifyErrors = true,     -- Teleport failures / prolonged stalls
+    WebhookNotifyErrors = true,     -- Teleport failures / prolonged stalls / disconnects
     LoopInterval = 0.25,            -- 0.10 .. 1.00s
     PromptCooldown = 0.45,          -- 0.15 .. 2.50s per-target remote/prompt cooldown
 }
@@ -117,12 +160,30 @@ end
 if type(Config.SkillPriority) ~= "table" then
     Config.SkillPriority = {}
 end
+Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
+
+-- Persistent Session Metrics across reloads
+env.GrimwildsSessionStats = env.GrimwildsSessionStats or {
+    SessionStartUnix = os.time(),
+    SessionStartClock = os.clock(),
+    RunsCompleted = 0,
+    TotalGoldEarned = 0,
+    LastObservedRunGold = 0,
+    LastHourlyAt = os.clock(),
+}
+local SessionStats = env.GrimwildsSessionStats
 
 local Running = true
 local Connections = {}
 local LoadedWindow = nil
+local MainWindowFrame = nil
+local FloatingToggleGui = nil
+local BlackScreenGui = nil
+local EspContainer = nil
 local ActiveMoveCleanup = nil
 local ActiveSprintCleanup = nil
+local RestoreFullbrightFn = nil
+local RestoreFpsBoostFn = nil
 local LastTeleportFailedAt = 0
 
 -- Executor threads run at Identity 8 (RobloxScript), which blocks native game ModuleScript
@@ -148,6 +209,153 @@ local function callWithIdentity(targetId, fn, ...)
     return pcall(fn, ...)
 end
 
+-- Timeout-Safe Remote Invoker: Prevents lagged InvokeServer calls from permanently yielding the bot!
+local function invokeWithTimeout(remote, timeoutSec, ...)
+    if not remote then
+        return false, "NoRemote"
+    end
+    local args = table.pack(...)
+    local limit = tonumber(timeoutSec) or 4.5
+    local done = false
+    local callOk = false
+    local r1, r2 = nil, nil
+
+    task.spawn(function()
+        callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+            callOk, r1, r2 = pcall(function()
+                return remote:InvokeServer(table.unpack(args, 1, args.n))
+            end)
+        end)
+        done = true
+    end)
+
+    local deadline = os.clock() + limit
+    while not done and Running and os.clock() < deadline do
+        task.wait(0.03)
+    end
+
+    if not done then
+        return false, "Timeout"
+    end
+    return callOk, r1, r2
+end
+
+local function applyHumanizedDelay()
+    if Config.HumanizedDelay then
+        task.wait(0.12 + math.random() * 0.23)
+    end
+end
+
+-- Safe UI Parent Helper (Executor Identity Only — NEVER called directly from Identity 2!)
+local function getSafeUiParent()
+    local parentInst = nil
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(gethui) == "function" then
+            local okH, hui = pcall(gethui)
+            if okH and hui then
+                parentInst = hui
+                return
+            end
+        end
+        local okCG, cg = pcall(game.GetService, game, "CoreGui")
+        if okCG and cg then
+            parentInst = cg
+        end
+    end)
+    return parentInst
+end
+
+-- ============================================================================
+-- PERSISTENT JSON STORAGE (SkillPriority + BoonWhitelist + BoonBlacklist)
+-- ============================================================================
+local CUSTOM_LISTS_FOLDER = "GrimwildsAuto"
+local CUSTOM_LISTS_PATH = "GrimwildsAuto/custom_lists.json"
+
+local function saveCustomListsJson()
+    local savedOk = false
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(writefile) ~= "function" then return end
+        pcall(function()
+            if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(CUSTOM_LISTS_FOLDER) then
+                makefolder(CUSTOM_LISTS_FOLDER)
+            end
+            local data = {
+                SkillPriority = type(Config.SkillPriority) == "table" and Config.SkillPriority or {},
+                PathPriority = normalizePathPriorityList(Config.PathPriority),
+                PrioritizeSubclass = (Config.PrioritizeSubclass ~= false),
+                BoonWhitelist = tostring(Config.BoonWhitelist or ""),
+                BoonBlacklist = tostring(Config.BoonBlacklist or ""),
+            }
+            writefile(CUSTOM_LISTS_PATH, HttpService:JSONEncode(data))
+            savedOk = true
+        end)
+    end)
+    return savedOk
+end
+
+local function loadCustomListsJson()
+    local loadedOk = false
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+        pcall(function()
+            if not isfile(CUSTOM_LISTS_PATH) then return end
+            local raw = readfile(CUSTOM_LISTS_PATH)
+            if type(raw) ~= "string" or raw == "" then return end
+            local decoded = HttpService:JSONDecode(raw)
+            if type(decoded) ~= "table" then return end
+            if type(decoded.SkillPriority) == "table" then
+                local clean = {}
+                for _, v in ipairs(decoded.SkillPriority) do
+                    if type(v) == "string" and v ~= "" then
+                        table.insert(clean, v)
+                    end
+                end
+                Config.SkillPriority = clean
+            end
+            if type(decoded.PathPriority) == "table" then
+                Config.PathPriority = normalizePathPriorityList(decoded.PathPriority)
+            end
+            if type(decoded.PrioritizeSubclass) == "boolean" then
+                Config.PrioritizeSubclass = decoded.PrioritizeSubclass
+            end
+            if type(decoded.BoonWhitelist) == "string" then
+                Config.BoonWhitelist = decoded.BoonWhitelist
+            end
+            if type(decoded.BoonBlacklist) == "string" then
+                Config.BoonBlacklist = decoded.BoonBlacklist
+            end
+            loadedOk = true
+        end)
+    end)
+    return loadedOk
+end
+
+loadCustomListsJson()
+env.GrimwildsSaveCustomLists = saveCustomListsJson
+env.GrimwildsLoadCustomLists = loadCustomListsJson
+
+local function parseKeywordList(csvStr)
+    local out = {}
+    if type(csvStr) ~= "string" or csvStr == "" then
+        return out
+    end
+    for token in string.gmatch(csvStr, "[^,]+") do
+        local clean = token:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if clean ~= "" then
+            table.insert(out, clean)
+        end
+    end
+    return out
+end
+
+local function formatSessionDuration(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    return string.format("%02d:%02d:%02d", h, m, s)
+end
+
 env.GrimwildsAutoCleanup = function()
     Running = false
     if type(ActiveMoveCleanup) == "function" then
@@ -158,6 +366,17 @@ env.GrimwildsAutoCleanup = function()
         pcall(ActiveSprintCleanup)
         ActiveSprintCleanup = nil
     end
+    if type(RestoreFullbrightFn) == "function" then
+        pcall(RestoreFullbrightFn)
+        RestoreFullbrightFn = nil
+    end
+    if type(RestoreFpsBoostFn) == "function" then
+        pcall(RestoreFpsBoostFn)
+        RestoreFpsBoostFn = nil
+    end
+    pcall(function()
+        RunService:Set3dRenderingEnabled(true)
+    end)
     for i = #Connections, 1, -1 do
         local c = Connections[i]
         if c and c.Disconnect then
@@ -165,17 +384,28 @@ env.GrimwildsAutoCleanup = function()
         end
         Connections[i] = nil
     end
-    if LoadedWindow and type(LoadedWindow.Unload) == "function" then
-        callWithIdentity(EXECUTOR_IDENTITY, function()
-            LoadedWindow:Unload()
-        end)
-    end
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if FloatingToggleGui and FloatingToggleGui.Parent then
+            pcall(FloatingToggleGui.Destroy, FloatingToggleGui)
+            FloatingToggleGui = nil
+        end
+        if BlackScreenGui and BlackScreenGui.Parent then
+            pcall(BlackScreenGui.Destroy, BlackScreenGui)
+            BlackScreenGui = nil
+        end
+        if EspContainer and EspContainer.Parent then
+            pcall(EspContainer.Destroy, EspContainer)
+            EspContainer = nil
+        end
+        if LoadedWindow and type(LoadedWindow.Unload) == "function" then
+            pcall(LoadedWindow.Unload, LoadedWindow)
+        end
+    end)
 end
 
 -- ============================================================================
 -- NON-BLOCKING DISCORD WEBHOOK NOTIFIER (EXECUTOR HTTP, RATE-LIMITED, DEDUPED)
 -- ============================================================================
-local HttpService = game:GetService("HttpService")
 
 local function resolveHttpRequest()
     local fn = nil
@@ -302,8 +532,10 @@ local function sendWebhook(title, description, colorHex, fields, opts)
         end
     end
 
+    local pingUserId = tostring(Config.WebhookPingUserId or ""):match("%d+")
     local payload = {
         username = "Grimwilds Auto",
+        content = (opts.Ping and pingUserId and pingUserId ~= "") and ("<@" .. pingUserId .. ">") or nil,
         embeds = { {
             title = tostring(title or "Grimwilds"):sub(1, 256),
             description = tostring(description or ""):sub(1, 4000),
@@ -347,13 +579,41 @@ local function resetWebhookDedupe(prefix)
 end
 
 -- ============================================================================
--- ANTI-AFK & TELEPORT FAILURE MONITOR
+-- ANTI-AFK, TELEPORT FAILURE, AUTO-REINJECT & KICK/DISCONNECT REJOIN
 -- ============================================================================
 table.insert(Connections, LocalPlayer.Idled:Connect(function()
     callWithIdentity(EXECUTOR_IDENTITY, function()
         VirtualUser:CaptureController()
         VirtualUser:ClickButton2(Vector2.zero)
     end)
+end))
+
+local queuedTeleportScriptUrl = nil
+local function armQueueOnTeleportIfConfigured()
+    local rawUrl = tostring(Config.AutoReinjectUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if rawUrl == "" or not rawUrl:match("^https?://") or rawUrl == queuedTeleportScriptUrl then
+        return false
+    end
+    local armed = false
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        local qFn = (type(queue_on_teleport) == "function" and queue_on_teleport)
+            or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+            or nil
+        if qFn then
+            local snippet = string.format("pcall(function() loadstring(game:HttpGet(%q))() end)", rawUrl)
+            local okQ = pcall(qFn, snippet)
+            if okQ then
+                queuedTeleportScriptUrl = rawUrl
+                armed = true
+            end
+        end
+    end)
+    return armed
+end
+armQueueOnTeleportIfConfigured()
+
+table.insert(Connections, LocalPlayer.OnTeleport:Connect(function()
+    armQueueOnTeleportIfConfigured()
 end))
 
 local lastTeleportWebhookAt = -1e9
@@ -367,9 +627,284 @@ table.insert(Connections, TeleportService.TeleportInitFailed:Connect(function(_p
         sendWebhook("⚠️ Teleport Failed", "Teleport attempt failed; auto-recovery will retry.", "E06666", {
             { name = "Result", value = tostring(teleportResult) },
             { name = "Message", value = tostring(errorMessage), inline = false },
-        })
+        }, { Ping = true })
     end
 end))
+
+local disconnectRejoinTriggered = false
+local function handleKickOrDisconnect(errMsg)
+    errMsg = tostring(errMsg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if errMsg == "" or disconnectRejoinTriggered or not Running then
+        return
+    end
+    disconnectRejoinTriggered = true
+    if Config.WebhookNotifyErrors then
+        sendWebhook("🚨 Disconnected / Kicked", "Client lost connection or was kicked.", "CC0000", {
+            { name = "Error Message", value = errMsg:sub(1, 900), inline = false },
+            { name = "Auto Rejoin", value = tostring(Config.AutoRejoinOnKick == true) },
+        }, { Ping = true, DedupeKey = "Disconnect:" .. tostring(game.JobId) })
+    end
+    if Config.AutoRejoinOnKick then
+        task.spawn(function()
+            armQueueOnTeleportIfConfigured()
+            task.wait(2.5)
+            while Running and Config.AutoRejoinOnKick do
+                pcall(function()
+                    TeleportService:Teleport(LOBBY_PLACE_ID, LocalPlayer)
+                end)
+                task.wait(6.0)
+            end
+        end)
+    end
+end
+
+pcall(function()
+    table.insert(Connections, GuiService.ErrorMessageChanged:Connect(handleKickOrDisconnect))
+end)
+
+-- ============================================================================
+-- 24/7 AFK PERFORMANCE (FPS BOOST / FPS CAP / BLACK SCREEN) & CAVE VISUALS
+-- ============================================================================
+local function applyFpsCapValue(fps)
+    local targetFps = math.clamp(math.round(tonumber(fps) or 60), 15, 240)
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(setfpscap) == "function" then
+            pcall(setfpscap, targetFps)
+        end
+    end)
+end
+
+local savedFpsLighting = nil
+local disabledFpsEffects = setmetatable({}, { __mode = "k" })
+
+local function setFpsBoostEnabled(enabled)
+    if enabled then
+        if not savedFpsLighting then
+            savedFpsLighting = {
+                GlobalShadows = Lighting.GlobalShadows,
+                PostEffects = {},
+            }
+            for _, eff in ipairs(Lighting:GetChildren()) do
+                if eff:IsA("PostEffect") then
+                    savedFpsLighting.PostEffects[eff] = eff.Enabled
+                end
+            end
+        end
+        pcall(function()
+            Lighting.GlobalShadows = false
+            for eff in pairs(savedFpsLighting.PostEffects) do
+                if eff and eff.Parent then
+                    eff.Enabled = false
+                end
+            end
+        end)
+        pcall(function()
+            for _, desc in ipairs(workspace:GetDescendants()) do
+                if (desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Sparkles") or desc:IsA("Smoke") or desc:IsA("Fire"))
+                    and desc.Enabled
+                    and not (EspContainer and desc:IsDescendantOf(EspContainer))
+                then
+                    disabledFpsEffects[desc] = true
+                    desc.Enabled = false
+                end
+            end
+        end)
+        applyFpsCapValue(Config.FpsCap)
+    else
+        if savedFpsLighting then
+            pcall(function()
+                Lighting.GlobalShadows = savedFpsLighting.GlobalShadows
+                for eff, wasOn in pairs(savedFpsLighting.PostEffects) do
+                    if eff and eff.Parent then
+                        eff.Enabled = wasOn
+                    end
+                end
+            end)
+            savedFpsLighting = nil
+        end
+        for inst in pairs(disabledFpsEffects) do
+            if inst and inst.Parent then
+                pcall(function() inst.Enabled = true end)
+            end
+            disabledFpsEffects[inst] = nil
+        end
+    end
+end
+RestoreFpsBoostFn = function()
+    setFpsBoostEnabled(false)
+end
+
+local savedFullbrightState = nil
+local function applyFullbrightOnce()
+    pcall(function()
+        Lighting.Brightness = 2.5
+        Lighting.ClockTime = 14
+        Lighting.FogStart = 0
+        Lighting.FogEnd = 100000
+        Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+        Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+        local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+        if atmo then
+            atmo.Density = 0
+            atmo.Haze = 0
+            atmo.Glare = 0
+        end
+    end)
+end
+
+local function setFullbrightEnabled(enabled)
+    if enabled then
+        if not savedFullbrightState then
+            local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+            savedFullbrightState = {
+                Brightness = Lighting.Brightness,
+                ClockTime = Lighting.ClockTime,
+                FogStart = Lighting.FogStart,
+                FogEnd = Lighting.FogEnd,
+                Ambient = Lighting.Ambient,
+                OutdoorAmbient = Lighting.OutdoorAmbient,
+                Atmosphere = atmo,
+                AtmoDensity = atmo and atmo.Density or nil,
+                AtmoHaze = atmo and atmo.Haze or nil,
+                AtmoGlare = atmo and atmo.Glare or nil,
+            }
+        end
+        applyFullbrightOnce()
+    elseif savedFullbrightState then
+        pcall(function()
+            Lighting.Brightness = savedFullbrightState.Brightness
+            Lighting.ClockTime = savedFullbrightState.ClockTime
+            Lighting.FogStart = savedFullbrightState.FogStart
+            Lighting.FogEnd = savedFullbrightState.FogEnd
+            Lighting.Ambient = savedFullbrightState.Ambient
+            Lighting.OutdoorAmbient = savedFullbrightState.OutdoorAmbient
+            local atmo = savedFullbrightState.Atmosphere or Lighting:FindFirstChildOfClass("Atmosphere")
+            if atmo and savedFullbrightState.AtmoDensity ~= nil then
+                atmo.Density = savedFullbrightState.AtmoDensity
+                atmo.Haze = savedFullbrightState.AtmoHaze or 0
+                atmo.Glare = savedFullbrightState.AtmoGlare or 0
+            end
+        end)
+        savedFullbrightState = nil
+    end
+end
+RestoreFullbrightFn = function()
+    setFullbrightEnabled(false)
+end
+
+local blackScreenStatsLabel = nil
+local onBlackScreenSyncToggle = nil
+
+local function setBlackScreenEnabled(enabled)
+    local active = (enabled == true) and Running
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if active then
+            if not (BlackScreenGui and BlackScreenGui.Parent) then
+                local uiParent = getSafeUiParent()
+                if uiParent then
+                    local sg = Instance.new("ScreenGui")
+                    sg.Name = "GrimwildsBlackScreen"
+                    sg.IgnoreGuiInset = true
+                    sg.DisplayOrder = 999980
+                    sg.ResetOnSpawn = false
+
+                    local bg = Instance.new("Frame")
+                    bg.Name = "Backdrop"
+                    bg.Size = UDim2.fromScale(1, 1)
+                    bg.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+                    bg.BorderSizePixel = 0
+                    bg.Parent = sg
+
+                    local title = Instance.new("TextLabel")
+                    title.Size = UDim2.new(1, -40, 0, 38)
+                    title.Position = UDim2.new(0, 20, 0.30, 0)
+                    title.BackgroundTransparency = 1
+                    title.Font = Enum.Font.GothamBold
+                    title.TextSize = 24
+                    title.TextColor3 = Color3.fromRGB(224, 192, 118)
+                    title.Text = "GRIMWILDS 24/7 AFK MODE (3D RENDERING OFF)"
+                    title.Parent = bg
+
+                    local statsLbl = Instance.new("TextLabel")
+                    statsLbl.Name = "LiveStats"
+                    statsLbl.Size = UDim2.new(1, -40, 0, 130)
+                    statsLbl.Position = UDim2.new(0, 20, 0.37, 0)
+                    statsLbl.BackgroundTransparency = 1
+                    statsLbl.Font = Enum.Font.GothamMedium
+                    statsLbl.TextSize = 16
+                    statsLbl.LineHeight = 1.35
+                    statsLbl.TextColor3 = Color3.fromRGB(215, 215, 225)
+                    statsLbl.Text = "Initializing AFK telemetry..."
+                    statsLbl.Parent = bg
+                    blackScreenStatsLabel = statsLbl
+
+                    local wakeBtn = Instance.new("TextButton")
+                    wakeBtn.Name = "DisableBlackScreenBtn"
+                    wakeBtn.Size = UDim2.fromOffset(250, 44)
+                    wakeBtn.AnchorPoint = Vector2.new(0.5, 0)
+                    wakeBtn.Position = UDim2.new(0.5, 0, 0.62, 0)
+                    wakeBtn.BackgroundColor3 = Color3.fromRGB(36, 36, 48)
+                    wakeBtn.Font = Enum.Font.GothamBold
+                    wakeBtn.TextSize = 14
+                    wakeBtn.TextColor3 = Color3.fromRGB(240, 220, 165)
+                    wakeBtn.Text = "Tap to Resume 3D Screen"
+                    wakeBtn.Parent = bg
+
+                    local corner = Instance.new("UICorner")
+                    corner.CornerRadius = UDim.new(0, 10)
+                    corner.Parent = wakeBtn
+
+                    local stroke = Instance.new("UIStroke")
+                    stroke.Color = Color3.fromRGB(214, 180, 108)
+                    stroke.Thickness = 1.5
+                    stroke.Parent = wakeBtn
+
+                    wakeBtn.Activated:Connect(function()
+                        Config.BlackScreenAfk = false
+                        setBlackScreenEnabled(false)
+                        if type(onBlackScreenSyncToggle) == "function" then
+                            pcall(onBlackScreenSyncToggle, false)
+                        end
+                    end)
+
+                    sg.Parent = uiParent
+                    BlackScreenGui = sg
+                end
+            end
+            if BlackScreenGui then
+                BlackScreenGui.Enabled = true
+            end
+            pcall(function()
+                RunService:Set3dRenderingEnabled(false)
+            end)
+        else
+            pcall(function()
+                RunService:Set3dRenderingEnabled(true)
+            end)
+            if BlackScreenGui then
+                BlackScreenGui.Enabled = false
+            end
+        end
+    end)
+end
+
+-- Lightweight Cave ESP Tracker (Updated on background timer when Config.DungeonEsp == true)
+local activeEspRecords = {}
+
+local function clearAllDungeonEsp()
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        for target, rec in pairs(activeEspRecords) do
+            if rec.Highlight and rec.Highlight.Parent then pcall(rec.Highlight.Destroy, rec.Highlight) end
+            if rec.Billboard and rec.Billboard.Parent then pcall(rec.Billboard.Destroy, rec.Billboard) end
+            activeEspRecords[target] = nil
+        end
+        if EspContainer and EspContainer.Parent then
+            pcall(EspContainer.ClearAllChildren, EspContainer)
+        end
+    end)
+end
+
+local DungeonEspProvider = nil -- Bound by runDungeon() with live InteractableHandler trap detection
 
 -- ============================================================================
 -- CLASS PROFILES & STAT WEIGHTS
@@ -471,10 +1006,13 @@ end
 local function createUI()
     local statusLabel = nil
     local vitalsLabel = nil
+    local sessionLabel = nil
     local priorityQueueLabel = nil
     local ownedSkillDropdown = nil
+    local blackScreenToggleObj = nil
     local lastStatusStr = ""
     local lastVitalsStr = ""
+    local lastSessionStr = ""
 
     local function safeCreateLabel(section, text)
         local obj = nil
@@ -604,18 +1142,19 @@ local function createUI()
                     if okCG and cg then table.insert(roots, cg) end
 
                     for _, root in ipairs(roots) do
-                        for _, desc in ipairs(root:GetDescendants()) do
-                            if desc:IsA("TextLabel") and desc.Text == "Grimwilds Auto" then
-                                local sg = desc:FindFirstAncestorOfClass("ScreenGui")
-                                if sg then
-                                    for _, child in ipairs(sg:GetChildren()) do
-                                        if child:IsA("GuiObject") and child.AbsoluteSize.X >= 300 then
-                                            mainFrame = child
-                                            break
-                                        end
-                                    end
+                        for _, sg in ipairs(root:GetChildren()) do
+                            if sg:IsA("ScreenGui") and sg:FindFirstChild("Base") and sg:FindFirstChild("Notifications") then
+                                mainFrame = sg.Base
+                                break
+                            end
+                        end
+                        if not mainFrame then
+                            for _, desc in ipairs(root:GetDescendants()) do
+                                if desc:IsA("TextLabel") and desc.Text:find("Grimwilds Auto", 1, true) then
+                                    local sg = desc:FindFirstAncestorOfClass("ScreenGui")
+                                    mainFrame = sg and sg:FindFirstChild("Base") or nil
+                                    if mainFrame then break end
                                 end
-                                if mainFrame then break end
                             end
                         end
                         if mainFrame then break end
@@ -623,8 +1162,9 @@ local function createUI()
                 end
 
                 if not mainFrame then return end
+                MainWindowFrame = mainFrame
 
-                local uiScale = mainFrame:FindFirstChild("ResponsiveScale")
+                local uiScale = mainFrame:FindFirstChild("BaseUIScale") or mainFrame:FindFirstChild("ResponsiveScale")
                 if not (uiScale and uiScale:IsA("UIScale")) then
                     uiScale = Instance.new("UIScale")
                     uiScale.Name = "ResponsiveScale"
@@ -633,7 +1173,7 @@ local function createUI()
 
                 local function updateUiScale()
                     local cam = workspace.CurrentCamera
-                    if not (cam and uiScale and uiScale.Parent) then return end
+                    if not (cam and mainFrame and mainFrame.Parent) then return end
                     local vp = cam.ViewportSize
                     if vp.X <= 0 or vp.Y <= 0 then return end
 
@@ -644,13 +1184,117 @@ local function createUI()
                     else
                         scale = math.clamp(math.min((vp.X * 0.42) / BASE_W, (vp.Y * 0.52) / BASE_H), 0.65, 1.15)
                     end
-                    uiScale.Scale = scale
+                    if type(Window.SetScale) == "function" then
+                        pcall(Window.SetScale, Window, scale)
+                    elseif uiScale and uiScale.Parent then
+                        uiScale.Scale = scale
+                    end
                 end
 
-                updateUiScale()
-                local cam = workspace.CurrentCamera
-                if cam then
-                    table.insert(Connections, cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateUiScale))
+                local camViewportConn = nil
+                local function bindCurrentCamera()
+                    if camViewportConn and camViewportConn.Disconnect then
+                        pcall(camViewportConn.Disconnect, camViewportConn)
+                        camViewportConn = nil
+                    end
+                    local cam = workspace.CurrentCamera
+                    if cam then
+                        camViewportConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateUiScale)
+                        table.insert(Connections, camViewportConn)
+                    end
+                    updateUiScale()
+                end
+
+                bindCurrentCamera()
+                table.insert(Connections, workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCurrentCamera))
+
+                -- Draggable Mobile & PC Floating Toggle Button ("GW")
+                local uiParent = getSafeUiParent()
+                if uiParent then
+                    local floatSg = Instance.new("ScreenGui")
+                    floatSg.Name = "GrimwildsMobileToggle"
+                    floatSg.IgnoreGuiInset = true
+                    floatSg.DisplayOrder = 999999
+                    floatSg.ResetOnSpawn = false
+
+                    local btn = Instance.new("TextButton")
+                    btn.Name = "ToggleBtn"
+                    btn.Size = UDim2.fromOffset(46, 46)
+                    btn.Position = UDim2.new(0, 18, 0.5, -23)
+                    btn.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
+                    btn.BackgroundTransparency = 0.12
+                    btn.Font = Enum.Font.GothamBold
+                    btn.TextSize = 15
+                    btn.TextColor3 = Color3.fromRGB(235, 205, 130)
+                    btn.Text = "GW"
+                    btn.AutoButtonColor = true
+                    btn.Parent = floatSg
+
+                    local corner = Instance.new("UICorner")
+                    corner.CornerRadius = UDim.new(1, 0)
+                    corner.Parent = btn
+
+                    local stroke = Instance.new("UIStroke")
+                    stroke.Color = Color3.fromRGB(214, 180, 108)
+                    stroke.Thickness = 1.6
+                    stroke.Parent = btn
+
+                    local dragging = false
+                    local dragInput = nil
+                    local dragStart = nil
+                    local startPos = nil
+                    local movedFar = false
+
+                    btn.InputBegan:Connect(function(input)
+                        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                            dragging = true
+                            movedFar = false
+                            dragStart = input.Position
+                            startPos = btn.Position
+                            input.Changed:Connect(function()
+                                if input.UserInputState == Enum.UserInputState.End then
+                                    dragging = false
+                                end
+                            end)
+                        end
+                    end)
+
+                    btn.InputChanged:Connect(function(input)
+                        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                            dragInput = input
+                        end
+                    end)
+
+                    table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
+                        if input == dragInput and dragging and dragStart and startPos then
+                            local delta = input.Position - dragStart
+                            if delta.Magnitude > 6 then
+                                movedFar = true
+                            end
+                            btn.Position = UDim2.new(
+                                startPos.X.Scale,
+                                startPos.X.Offset + delta.X,
+                                startPos.Y.Scale,
+                                startPos.Y.Offset + delta.Y
+                            )
+                        end
+                    end))
+
+                    btn.Activated:Connect(function()
+                        if movedFar then
+                            movedFar = false
+                            return
+                        end
+                        if MainWindowFrame and MainWindowFrame.Parent then
+                            MainWindowFrame.Visible = not MainWindowFrame.Visible
+                        elseif type(Window.SetState) == "function" then
+                            local okG, cur = pcall(Window.GetState, Window)
+                            pcall(Window.SetState, Window, not (okG and cur))
+                        end
+                    end)
+
+                    floatSg.Parent = uiParent
+                    FloatingToggleGui = floatSg
                 end
             end)
         end)
@@ -694,6 +1338,23 @@ local function createUI()
 
         statusLabel = safeCreateLabel(MainLeft, "Status: Initializing...")
         vitalsLabel = safeCreateLabel(MainLeft, "State: - | Class: - | HP: - | MP: -")
+        sessionLabel = safeCreateLabel(MainLeft, "Session: 0 runs | +0g | 00:00:00")
+
+        local FARM_PRESETS = { "Balanced", "Boss Rush", "Gather / Gold", "Safe Survival", "Class Upgrade Rush" }
+        local defaultPresetIdx = table.find(FARM_PRESETS, Config.FarmPreset) or 1
+        MainRight:Dropdown({
+            Name = "Farm Preset",
+            Multi = false,
+            Required = true,
+            Options = FARM_PRESETS,
+            Default = defaultPresetIdx,
+            Callback = function(val)
+                local picked = normalizeDropdownValue(val, "Balanced")
+                if table.find(FARM_PRESETS, picked) then
+                    Config.FarmPreset = picked
+                end
+            end,
+        }, "FarmPreset")
 
         MainRight:Dropdown({
             Name = "Game Speed",
@@ -738,6 +1399,14 @@ local function createUI()
                 Config.AutoRecoverTeleport = state
             end,
         }, "AutoRecoverTeleport")
+
+        MainRight:Toggle({
+            Name = "Auto Rejoin on Kick / Disconnect",
+            Default = Config.AutoRejoinOnKick,
+            Callback = function(state)
+                Config.AutoRejoinOnKick = state
+            end,
+        }, "AutoRejoinOnKick")
 
         -- ====================================================================
         -- TAB 2: COMBAT
@@ -856,6 +1525,14 @@ local function createUI()
             end,
         }, "AutoStruggleQTE")
 
+        CombatRight:Toggle({
+            Name = "Humanized Action Delay (0.12-0.35s)",
+            Default = Config.HumanizedDelay,
+            Callback = function(state)
+                Config.HumanizedDelay = state
+            end,
+        }, "HumanizedDelay")
+
         -- ====================================================================
         -- TAB 3: SKILL PRIORITY (DYNAMIC OWNED SKILL LIST)
         -- ====================================================================
@@ -903,6 +1580,7 @@ local function createUI()
                 end
                 table.insert(Config.SkillPriority, actId)
                 SkillBridge.MoveCursor = #Config.SkillPriority
+                saveCustomListsJson()
                 refreshQueueDisplay()
             end,
         })
@@ -939,6 +1617,7 @@ local function createUI()
                     table.insert(Config.SkillPriority, top)
                     SkillBridge.MoveCursor = #Config.SkillPriority
                 end
+                saveCustomListsJson()
                 refreshQueueDisplay()
             end,
         })
@@ -949,6 +1628,7 @@ local function createUI()
                 if #Config.SkillPriority > 0 then
                     table.remove(Config.SkillPriority)
                     SkillBridge.MoveCursor = (#Config.SkillPriority > 0) and #Config.SkillPriority or nil
+                    saveCustomListsJson()
                     refreshQueueDisplay()
                 end
             end,
@@ -959,6 +1639,7 @@ local function createUI()
             Callback = function()
                 table.clear(Config.SkillPriority)
                 SkillBridge.MoveCursor = nil
+                saveCustomListsJson()
                 refreshQueueDisplay()
             end,
         })
@@ -995,6 +1676,26 @@ local function createUI()
                 end
             end,
         }, "AutoSprint")
+
+        AdvLeft:Toggle({
+            Name = "Fullbright (No Cave Darkness)",
+            Default = Config.Fullbright,
+            Callback = function(state)
+                Config.Fullbright = state
+                setFullbrightEnabled(state)
+            end,
+        }, "Fullbright")
+
+        AdvLeft:Toggle({
+            Name = "Cave ESP (Loot / Trap Forage / Doors)",
+            Default = Config.DungeonEsp,
+            Callback = function(state)
+                Config.DungeonEsp = state
+                if not state then
+                    clearAllDungeonEsp()
+                end
+            end,
+        }, "DungeonEsp")
 
         AdvLeft:Toggle({
             Name = "Auto Craft Gear",
@@ -1064,12 +1765,90 @@ local function createUI()
         }, "CampHealThreshold")
 
         AdvRight:Toggle({
+            Name = "Prioritize Subclass Paths",
+            Default = Config.PrioritizeSubclass,
+            Callback = function(state)
+                Config.PrioritizeSubclass = state
+                Config.AutoClassUpgrade = state
+                saveCustomListsJson()
+            end,
+        }, "PrioritizeSubclass")
+
+        AdvRight:Toggle({
             Name = "Auto Class Upgrade / Trials",
             Default = Config.AutoClassUpgrade,
             Callback = function(state)
                 Config.AutoClassUpgrade = state
             end,
         }, "AutoClassUpgrade")
+
+        -- Customizable Path-Voting Priority Order Controls
+        local selectedPathType = DEFAULT_PATH_PRIORITY[1]
+        local pathPriorityLabel = nil
+        local function refreshPathPriorityDisplay()
+            Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
+            local parts = {}
+            for idx, rType in ipairs(Config.PathPriority) do
+                local mark = (rType == selectedPathType) and ("[" .. rType .. "]") or rType
+                table.insert(parts, string.format("%d.%s", idx, mark))
+            end
+            safeUpdateLabel(pathPriorityLabel, "Path Order: " .. table.concat(parts, " > "))
+        end
+
+        pathPriorityLabel = safeCreateLabel(AdvRight, "Path Order: Loading...")
+        refreshPathPriorityDisplay()
+
+        AdvRight:Dropdown({
+            Name = "Select Path Type to Reorder",
+            Multi = false,
+            Required = true,
+            Options = DEFAULT_PATH_PRIORITY,
+            Default = 1,
+            Callback = function(val)
+                local picked = normalizeDropdownValue(val, DEFAULT_PATH_PRIORITY[1])
+                if table.find(DEFAULT_PATH_PRIORITY, picked) then
+                    selectedPathType = picked
+                    refreshPathPriorityDisplay()
+                end
+            end,
+        })
+
+        AdvRight:Button({
+            Name = "Move Path Type Up",
+            Callback = function()
+                Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
+                local idx = table.find(Config.PathPriority, selectedPathType)
+                if idx and idx > 1 then
+                    Config.PathPriority[idx], Config.PathPriority[idx - 1] =
+                        Config.PathPriority[idx - 1], Config.PathPriority[idx]
+                    saveCustomListsJson()
+                    refreshPathPriorityDisplay()
+                end
+            end,
+        })
+
+        AdvRight:Button({
+            Name = "Move Path Type Down",
+            Callback = function()
+                Config.PathPriority = normalizePathPriorityList(Config.PathPriority)
+                local idx = table.find(Config.PathPriority, selectedPathType)
+                if idx and idx < #Config.PathPriority then
+                    Config.PathPriority[idx], Config.PathPriority[idx + 1] =
+                        Config.PathPriority[idx + 1], Config.PathPriority[idx]
+                    saveCustomListsJson()
+                    refreshPathPriorityDisplay()
+                end
+            end,
+        })
+
+        AdvRight:Button({
+            Name = "Reset Default Path Priority",
+            Callback = function()
+                Config.PathPriority = table.clone(DEFAULT_PATH_PRIORITY)
+                saveCustomListsJson()
+                refreshPathPriorityDisplay()
+            end,
+        })
 
         AdvRight:Toggle({
             Name = "Auto Bounty Accept",
@@ -1110,6 +1889,38 @@ local function createUI()
                 Config.AutoRerollBadBoons = state
             end,
         }, "AutoRerollBadBoons")
+
+        pcall(function()
+            AdvRight:Input({
+                Name = "Boon Whitelist (+500, CSV)",
+                Placeholder = "lifesteal, crit, momentum...",
+                AcceptedCharacters = "All",
+                Default = tostring(Config.BoonWhitelist or ""),
+                Callback = function(text)
+                    Config.BoonWhitelist = tostring(text or "")
+                    saveCustomListsJson()
+                end,
+                onChanged = function(text)
+                    Config.BoonWhitelist = tostring(text or "")
+                    saveCustomListsJson()
+                end,
+            }, "BoonWhitelist")
+
+            AdvRight:Input({
+                Name = "Boon Blacklist (-500, CSV)",
+                Placeholder = "bargain, glass...",
+                AcceptedCharacters = "All",
+                Default = tostring(Config.BoonBlacklist or ""),
+                Callback = function(text)
+                    Config.BoonBlacklist = tostring(text or "")
+                    saveCustomListsJson()
+                end,
+                onChanged = function(text)
+                    Config.BoonBlacklist = tostring(text or "")
+                    saveCustomListsJson()
+                end,
+            }, "BoonBlacklist")
+        end)
 
         AdvRight:Toggle({
             Name = "Auto Take Relic",
@@ -1215,6 +2026,65 @@ local function createUI()
             end,
         }, "PromptCooldown")
 
+        -- 24/7 AFK Performance & Reinject Section
+        local SetAfk = SettingsTab:Section({ Side = "Left" })
+        pcall(function()
+            SetAfk:Header({ Text = "24/7 AFK & Performance" })
+        end)
+
+        SetAfk:Toggle({
+            Name = "FPS Boost (Potato Mode)",
+            Default = Config.FpsBoost,
+            Callback = function(state)
+                Config.FpsBoost = state
+                setFpsBoostEnabled(state)
+            end,
+        }, "FpsBoost")
+
+        SetAfk:Slider({
+            Name = "FPS Cap",
+            Default = math.clamp(math.round(tonumber(Config.FpsCap) or 60), 15, 60),
+            Minimum = 15,
+            Maximum = 60,
+            Precision = 0,
+            Callback = function(val)
+                Config.FpsCap = math.clamp(math.round(tonumber(val) or 60), 15, 60)
+                applyFpsCapValue(Config.FpsCap)
+            end,
+        }, "FpsCap")
+
+        blackScreenToggleObj = SetAfk:Toggle({
+            Name = "Black Screen AFK (Disable 3D)",
+            Default = Config.BlackScreenAfk,
+            Callback = function(state)
+                Config.BlackScreenAfk = state
+                setBlackScreenEnabled(state)
+            end,
+        }, "BlackScreenAfk")
+
+        onBlackScreenSyncToggle = function(newState)
+            if blackScreenToggleObj and type(blackScreenToggleObj.UpdateState) == "function" then
+                pcall(blackScreenToggleObj.UpdateState, blackScreenToggleObj, newState)
+            end
+        end
+
+        pcall(function()
+            SetAfk:Input({
+                Name = "Auto-Reinject Script URL",
+                Placeholder = "https://raw.githubusercontent.com/.../main.lua",
+                AcceptedCharacters = "All",
+                Default = tostring(Config.AutoReinjectUrl or ""),
+                Callback = function(text)
+                    Config.AutoReinjectUrl = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    armQueueOnTeleportIfConfigured()
+                end,
+                onChanged = function(text)
+                    Config.AutoReinjectUrl = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    armQueueOnTeleportIfConfigured()
+                end,
+            }, "AutoReinjectUrl")
+        end)
+
         -- Discord Webhook Controls
         local SetWebhook = SettingsTab:Section({ Side = "Left" })
         pcall(function()
@@ -1242,7 +2112,31 @@ local function createUI()
                     Config.WebhookUrl = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
                 end,
             }, "WebhookUrl")
+
+            SetWebhook:Input({
+                Name = "Discord Ping User ID (Optional)",
+                Placeholder = "123456789012345678",
+                AcceptedCharacters = "Numeric",
+                Default = tostring(Config.WebhookPingUserId or ""),
+                Callback = function(text)
+                    Config.WebhookPingUserId = tostring(text or ""):gsub("%D", "")
+                end,
+                onChanged = function(text)
+                    Config.WebhookPingUserId = tostring(text or ""):gsub("%D", "")
+                end,
+            }, "WebhookPingUserId")
         end)
+
+        SetWebhook:Toggle({
+            Name = "Hourly AFK Summary",
+            Default = Config.WebhookHourlySummary,
+            Callback = function(state)
+                Config.WebhookHourlySummary = state
+                if state then
+                    SessionStats.LastHourlyAt = os.clock()
+                end
+            end,
+        }, "WebhookHourlySummary")
 
         SetWebhook:Toggle({
             Name = "Notify on Run End",
@@ -1331,10 +2225,70 @@ local function createUI()
             math.round(maxMana or 0)
         )
         env.GrimwildsAutoLastVitals = txt
-        if txt == lastVitalsStr then return end
-        lastVitalsStr = txt
-        safeUpdateLabel(vitalsLabel, txt)
+        if txt ~= lastVitalsStr then
+            lastVitalsStr = txt
+            safeUpdateLabel(vitalsLabel, txt)
+        end
+
+        local elapsed = os.clock() - (tonumber(SessionStats.SessionStartClock) or os.clock())
+        local sessTxt = string.format(
+            "Session: %d runs | +%dg | %s",
+            tonumber(SessionStats.RunsCompleted) or 0,
+            math.round(tonumber(SessionStats.TotalGoldEarned) or 0),
+            formatSessionDuration(elapsed)
+        )
+        env.GrimwildsAutoLastSession = sessTxt
+        if sessTxt ~= lastSessionStr then
+            lastSessionStr = sessTxt
+            safeUpdateLabel(sessionLabel, sessTxt)
+        end
+
+        if Config.BlackScreenAfk and blackScreenStatsLabel and blackScreenStatsLabel.Parent then
+            callWithIdentity(EXECUTOR_IDENTITY, function()
+                local gf = ReplicatedStorage:FindFirstChild("GameFolder")
+                local runGold = LocalPlayer:GetAttribute("RunGoldEarned") or LocalPlayer:GetAttribute("Gold") or 0
+                local cleared = gf and gf:GetAttribute("RunCleared") or 0
+                blackScreenStatsLabel.Text = string.format(
+                    "%s\nStatus: %s\nRun Gold: %s | Rooms Cleared: %s\n%s",
+                    txt,
+                    tostring(env.GrimwildsAutoLastStatus or "-"),
+                    tostring(runGold),
+                    tostring(cleared),
+                    sessTxt
+                )
+            end)
+        end
     end
+
+    -- Apply saved visual/AFK toggles on startup & maintain Fullbright / Cave ESP / Hourly Summary
+    if Config.Fullbright then setFullbrightEnabled(true) end
+    if Config.FpsBoost then setFpsBoostEnabled(true) end
+    if Config.BlackScreenAfk then setBlackScreenEnabled(true) end
+
+    task.spawn(function()
+        while Running do
+            if Config.Fullbright then
+                applyFullbrightOnce()
+            end
+            if Config.DungeonEsp and type(DungeonEspProvider) == "function" then
+                pcall(DungeonEspProvider)
+            end
+            if Config.WebhookEnabled and Config.WebhookHourlySummary then
+                local now = os.clock()
+                if (now - (tonumber(SessionStats.LastHourlyAt) or now)) >= 3600 then
+                    SessionStats.LastHourlyAt = now
+                    local elapsed = now - (tonumber(SessionStats.SessionStartClock) or now)
+                    sendWebhook("📊 Hourly AFK Summary", "Automated 60-minute session report.", "3D85C6", {
+                        { name = "Session Uptime", value = formatSessionDuration(elapsed) },
+                        { name = "Runs Completed", value = tostring(SessionStats.RunsCompleted or 0) },
+                        { name = "Total Gold Earned", value = "+" .. tostring(math.round(SessionStats.TotalGoldEarned or 0)) },
+                        { name = "Farm Preset", value = tostring(Config.FarmPreset or "Balanced") },
+                    })
+                end
+            end
+            task.wait(0.65)
+        end
+    end)
 
     return setStatus, setVitals
 end
@@ -1372,9 +2326,7 @@ local function runLobby()
 
             if Config.TryContinueSavedRun then
                 setStatus("Lobby: Checking saved expedition...")
-                local okCont, contRes = pcall(function()
-                    return RequestPlayer:InvokeServer("ContinueExpedition", 1)
-                end)
+                local okCont, contRes = invokeWithTimeout(RequestPlayer, 5.0, "ContinueExpedition", 1)
                 if okCont and contRes then
                     setStatus("Lobby: Resuming saved run...")
                     return
@@ -1382,9 +2334,7 @@ local function runLobby()
             end
 
             setStatus("Lobby: Starting Solo Run (Speed " .. tostring(Config.GameSpeed) .. ")...")
-            local okSolo, soloRes = pcall(function()
-                return RequestPlayer:InvokeServer("PlaySolo", Config.GameSpeed)
-            end)
+            local okSolo, soloRes = invokeWithTimeout(RequestPlayer, 5.0, "PlaySolo", Config.GameSpeed)
             if okSolo and soloRes then
                 setStatus("Lobby: Teleporting to dungeon...")
             else
@@ -1997,10 +2947,10 @@ local function runDungeon()
             end
 
             if type(runOnShiftFn) == "function" then
+                -- Primary native RunShift hook: NEVER touches OS/UI LeftShift state!
                 pcall(runOnShiftFn, "RunShift", Enum.UserInputState.Begin)
-            end
-
-            if not vimShiftHeld then
+            elseif not vimShiftHeld then
+                -- Fallback ONLY when native runOnShiftFn is unavailable
                 vimShiftHeld = true
                 callWithIdentity(EXECUTOR_IDENTITY, function()
                     if VirtualInputManager then
@@ -2111,7 +3061,7 @@ local function runDungeon()
 
     local function isAnyBlockingMinigameActive(char)
         local c = char or LocalPlayer.Character
-        if c and c:GetAttribute("Carried") == true then
+        if c and (c:GetAttribute("Carried") == true or c:GetAttribute("StruggleProgress") ~= nil) then
             return true
         end
         if UI.Foresight and UI.Foresight.State ~= nil then
@@ -2157,16 +3107,10 @@ local function runDungeon()
         return math.sqrt(dx * dx + dy * dy + dz * dz)
     end
 
+    -- Stand-Off Point Near Pillars/Obstacles:
+    -- Offsets targetPos 2.5-3.5 studs toward player (testing radial angles if a narrow pillar blocks the front)
+    -- and ground-checks with a downward raycast so the bot never walks dead-center into a pillar or post!
     local function computeWalkableStandPos(char, hrpPos, targetPos, stopDist, watchInst)
-        local flatVec = Vector3.new(targetPos.X - hrpPos.X, 0, targetPos.Z - hrpPos.Z)
-        local desiredStandBack = math.clamp((tonumber(stopDist) or 6) * 0.50, 2.5, 4.5)
-        local goalXZ
-        if flatVec.Magnitude > (desiredStandBack + 0.5) then
-            goalXZ = targetPos - (flatVec.Unit * desiredStandBack)
-        else
-            goalXZ = Vector3.new(targetPos.X, hrpPos.Y, targetPos.Z)
-        end
-
         local rayParams = RaycastParams.new()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
         local ignore = {}
@@ -2174,12 +3118,43 @@ local function runDungeon()
         if typeof(watchInst) == "Instance" then table.insert(ignore, watchInst) end
         rayParams.FilterDescendantsInstances = ignore
 
-        local rayOrigin = Vector3.new(goalXZ.X, math.max(targetPos.Y, hrpPos.Y) + 6.0, goalXZ.Z)
-        local hit = workspace:Raycast(rayOrigin, Vector3.new(0, -24.0, 0), rayParams)
-        if hit then
-            return Vector3.new(goalXZ.X, hit.Position.Y + 0.5, goalXZ.Z)
+        local desiredStandBack = math.clamp((tonumber(stopDist) or 6) * 0.48, 2.5, 3.5)
+        local flatToPlayer = Vector3.new(hrpPos.X - targetPos.X, 0, hrpPos.Z - targetPos.Z)
+        local baseDir = (flatToPlayer.Magnitude > 0.25) and flatToPlayer.Unit or Vector3.new(0, 0, 1)
+
+        local testAnglesDeg = { 0, 35, -35, 70, -70, 110, -110 }
+        local chosenXZ = targetPos + (baseDir * desiredStandBack)
+
+        for _, deg in ipairs(testAnglesDeg) do
+            local rad = math.rad(deg)
+            local cosA, sinA = math.cos(rad), math.sin(rad)
+            local rotDir = Vector3.new(
+                baseDir.X * cosA - baseDir.Z * sinA,
+                0,
+                baseDir.X * sinA + baseDir.Z * cosA
+            )
+            local candXZ = Vector3.new(
+                targetPos.X + rotDir.X * desiredStandBack,
+                hrpPos.Y,
+                targetPos.Z + rotDir.Z * desiredStandBack
+            )
+
+            -- Check that no solid pillar/wall sits directly on the stand-off spot
+            local chestOrigin = Vector3.new(targetPos.X, math.max(hrpPos.Y, targetPos.Y), targetPos.Z)
+            local sideCheck = workspace:Raycast(chestOrigin, Vector3.new(rotDir.X, 0, rotDir.Z) * (desiredStandBack + 0.8), rayParams)
+            local blockedByPillar = (sideCheck ~= nil and sideCheck.Instance ~= nil and sideCheck.Instance.CanCollide)
+
+            local groundOrigin = Vector3.new(candXZ.X, math.max(targetPos.Y, hrpPos.Y) + 6.0, candXZ.Z)
+            local floorHit = workspace:Raycast(groundOrigin, Vector3.new(0, -24.0, 0), rayParams)
+
+            if not blockedByPillar and floorHit then
+                return Vector3.new(candXZ.X, floorHit.Position.Y + 0.5, candXZ.Z)
+            elseif deg == 0 and floorHit then
+                chosenXZ = Vector3.new(candXZ.X, floorHit.Position.Y + 0.5, candXZ.Z)
+            end
         end
-        return Vector3.new(goalXZ.X, hrpPos.Y, goalXZ.Z)
+
+        return Vector3.new(chosenXZ.X, chosenXZ.Y or hrpPos.Y, chosenXZ.Z)
     end
 
     local function clickToMoveToTarget(targetPos, stopDist, timeoutSec, watchInst, allowedStates)
@@ -2197,6 +3172,9 @@ local function runDungeon()
         if computeDistanceToTarget(hrp.Position, targetPos) <= effectiveStop then
             return true
         end
+
+        local okStartRP, startRPVal = pcall(UI.InRunPhase, UI)
+        local startedInRunPhase = (okStartRP and startRPVal == true)
 
         local walkGoal = computeWalkableStandPos(char, hrp.Position, targetPos, effectiveStop, watchInst)
         local deadline = os.clock() + math.clamp(tonumber(timeoutSec) or 15, 3, 35)
@@ -2253,16 +3231,46 @@ local function runDungeon()
             if st == "Voting" or st == "Event" or st == "Loading" then
                 return true
             end
+            local okRP, inRP = pcall(UI.InRunPhase, UI)
+            local nowInRunPhase = (okRP and inRP == true)
+            if nowInRunPhase ~= startedInRunPhase then
+                -- Instant abort if UI:InRunPhase() starts mid-walk (or ends during a RunPhase lever walk)
+                return true
+            end
             if hasActiveHostileCombat() then
                 return true
             end
-            if allowedStates and not allowedStates[st] then
-                local okRP, inRP = pcall(UI.InRunPhase, UI)
-                if not (okRP and inRP == true) then
-                    return true
-                end
+            if allowedStates and not allowedStates[st] and not nowInRunPhase then
+                return true
             end
             return false
+        end
+
+        -- Rolling 0.35s horizontal (X, Z) sampler: returns true if displacement over 1.4s is < 1.5 studs!
+        local function makeAntiStuckSampler(initialPos)
+            local samples = { { t = os.clock(), x = initialPos.X, z = initialPos.Z } }
+            local lastSampleAt = samples[1].t
+            return function(curPos)
+                local now = os.clock()
+                if (now - lastSampleAt) < 0.35 then
+                    return false
+                end
+                lastSampleAt = now
+                table.insert(samples, { t = now, x = curPos.X, z = curPos.Z })
+                while #samples > 1 and (now - samples[1].t) > 1.75 do
+                    table.remove(samples, 1)
+                end
+                local oldest = samples[1]
+                if (now - oldest.t) >= 1.40 then
+                    local dx = curPos.X - oldest.x
+                    local dz = curPos.Z - oldest.z
+                    if math.sqrt(dx * dx + dz * dz) < 1.5 then
+                        samples = { { t = now, x = curPos.X, z = curPos.Z } }
+                        return true
+                    end
+                end
+                return false
+            end
         end
 
         -- Ensure PlayerControls are enabled if the game unlocked free-roam movement
@@ -2301,8 +3309,7 @@ local function runDungeon()
 
         local reached = false
         if ctmStarted then
-            local stuckWindowPos = hrp.Position
-            local stuckWindowAt = os.clock()
+            local checkStuck = makeAntiStuckSampler(hrp.Position)
             local ctmStuckRetries = 0
             while os.clock() < deadline do
                 if shouldAbort() then
@@ -2316,13 +3323,8 @@ local function runDungeon()
 
                 syncSprintWhileMoving()
 
-                local now = os.clock()
-                local flatMoved = Vector3.new(hrp.Position.X - stuckWindowPos.X, 0, hrp.Position.Z - stuckWindowPos.Z).Magnitude
-                if flatMoved >= 1.5 then
-                    stuckWindowPos = hrp.Position
-                    stuckWindowAt = now
-                elseif (now - stuckWindowAt) >= 1.5 then
-                    -- Anti-Stuck: < 1.5 studs over 1.5s -> Jump + recompute ClickToMove once, then fall back to PathfindingService!
+                if checkStuck(hrp.Position) then
+                    -- Anti-Stuck: < 1.5 studs over 1.4s -> Jump + recompute ClickToMove once, then hand off to Pillar-Avoiding PathfindingService!
                     hum.Jump = true
                     pcall(function()
                         if ClickToMoveController.CleanupPath then
@@ -2332,8 +3334,7 @@ local function runDungeon()
                     if ctmStuckRetries < 1 then
                         ctmStuckRetries = ctmStuckRetries + 1
                         walkGoal = computeWalkableStandPos(char, hrp.Position, targetPos, effectiveStop, watchInst)
-                        stuckWindowPos = hrp.Position
-                        stuckWindowAt = now
+                        checkStuck = makeAntiStuckSampler(hrp.Position)
                         if not startNativeClickToMove(walkGoal) then
                             break
                         end
@@ -2345,7 +3346,7 @@ local function runDungeon()
             end
         end
 
-        -- 2. FALLBACK: PathfindingService:CreatePath + Humanoid:MoveTo at normal WalkSpeed (with 1.5s Anti-Stuck Jump + Recompute)
+        -- 2. FALLBACK / PILLAR AVOIDER: PathfindingService:CreatePath (AgentRadius = 3.0, AgentHeight = 5.5) + Humanoid:MoveTo
         local pathRecomputes = 0
         while not reached and os.clock() < deadline and not shouldAbort() and pathRecomputes < 4 do
             pathRecomputes = pathRecomputes + 1
@@ -2354,8 +3355,8 @@ local function runDungeon()
             local waypoints = nil
             local okPath, pathObj = pcall(function()
                 return PathfindingService:CreatePath({
-                    AgentRadius = 2.5,
-                    AgentHeight = 5,
+                    AgentRadius = 3.0,
+                    AgentHeight = 5.5,
                     AgentCanJump = true,
                 })
             end)
@@ -2370,8 +3371,7 @@ local function runDungeon()
             end
 
             local stuckRecomputeNeeded = false
-            local stuckWindowPos = hrp.Position
-            local stuckWindowAt = os.clock()
+            local checkStuck = makeAntiStuckSampler(hrp.Position)
 
             if waypoints then
                 for idx = 2, #waypoints do
@@ -2399,12 +3399,7 @@ local function runDungeon()
                         if flatWp <= 3.6 then
                             break
                         end
-                        local now = os.clock()
-                        local flatMoved = Vector3.new(hrp.Position.X - stuckWindowPos.X, 0, hrp.Position.Z - stuckWindowPos.Z).Magnitude
-                        if flatMoved >= 1.5 then
-                            stuckWindowPos = hrp.Position
-                            stuckWindowAt = now
-                        elseif (now - stuckWindowAt) >= 1.5 then
+                        if checkStuck(hrp.Position) then
                             hum.Jump = true
                             stuckRecomputeNeeded = true
                             break
@@ -2426,18 +3421,12 @@ local function runDungeon()
                         break
                     end
                     syncSprintWhileMoving()
-                    local now = os.clock()
-                    local flatMoved = Vector3.new(hrp.Position.X - stuckWindowPos.X, 0, hrp.Position.Z - stuckWindowPos.Z).Magnitude
-                    if flatMoved >= 1.5 then
-                        stuckWindowPos = hrp.Position
-                        stuckWindowAt = now
-                    elseif (now - stuckWindowAt) >= 1.5 then
+                    if checkStuck(hrp.Position) then
                         hum.Jump = true
-                        stuckWindowPos = hrp.Position
-                        stuckWindowAt = now
                         walkGoal = computeWalkableStandPos(char, hrp.Position, targetPos, effectiveStop, watchInst)
                         nextRefresh = 0
                     end
+                    local now = os.clock()
                     if now >= nextRefresh then
                         nextRefresh = now + 0.55
                         hum:MoveTo(walkGoal)
@@ -2544,9 +3533,7 @@ local function runDungeon()
             if firePromptsNow and ihObj.CutPrompt then
                 fireInstantProximityPrompt(ihObj.CutPrompt)
             end
-            local okCut, cutRes = pcall(function()
-                return InteractRequest:InvokeServer("Interact", model, "Cut")
-            end)
+            local okCut, cutRes = invokeWithTimeout(InteractRequest, 4.5, "Interact", model, "Cut")
             if okCut and cutRes then
                 return true, true
             end
@@ -2582,11 +3569,9 @@ local function runDungeon()
             end
         end
 
-        -- 3. Direct InteractRequest:InvokeServer("Interact", model) + InteractableHandler hook
+        -- 3. Direct InteractRequest:InvokeServer("Interact", model) + InteractableHandler hook (Timeout-Safe)
         if model and model.Parent and model:FindFirstChild("InteractionPart") then
-            local okInv, invRes = pcall(function()
-                return InteractRequest:InvokeServer("Interact", model)
-            end)
+            local okInv, invRes = invokeWithTimeout(InteractRequest, 4.5, "Interact", model)
             if okInv and invRes then
                 if ihObj and type(ihObj.Interact) == "function" then
                     pcall(ihObj.Interact, ihObj)
@@ -3032,12 +4017,17 @@ local function runDungeon()
         local runEnd = UI.RunEnd
         if runEnd and runEnd.Root and runEnd.Root.Visible then
             local now = os.clock()
-            if runEndFirstSeenAt == nil and Config.WebhookNotifyRunEnd then
-                local alive = GameFolder and GameFolder:GetAttribute("PlayersAlive")
-                local cleared = GameFolder and GameFolder:GetAttribute("RunCleared")
-                local outcome = (alive == false) and "💀 Run Ended (Defeat)" or "🏁 Run Ended"
-                sendWebhook(outcome, string.format("Run finished after %s rooms. Auto %s.", tostring(cleared or "?"), Config.AutoPlayAgain and "replaying" or "returning to lobby"),
-                    (alive == false) and "CC0000" or "F1C232", buildRunSummaryFields(), { DedupeKey = "RunEnd:" .. tostring(game.JobId) .. ":" .. tostring(cleared) })
+            if runEndFirstSeenAt == nil then
+                SessionStats.RunsCompleted = (tonumber(SessionStats.RunsCompleted) or 0) + 1
+                if Config.WebhookNotifyRunEnd then
+                    local alive = GameFolder and GameFolder:GetAttribute("PlayersAlive")
+                    local cleared = GameFolder and GameFolder:GetAttribute("RunCleared")
+                    local outcome = (alive == false) and "💀 Run Ended (Defeat)" or "🏁 Run Ended"
+                    local summaryFields = buildRunSummaryFields()
+                    table.insert(summaryFields, { name = "Session Runs", value = tostring(SessionStats.RunsCompleted) })
+                    sendWebhook(outcome, string.format("Run finished after %s rooms. Auto %s.", tostring(cleared or "?"), Config.AutoPlayAgain and "replaying" or "returning to lobby"),
+                        (alive == false) and "CC0000" or "F1C232", summaryFields, { DedupeKey = "RunEnd:" .. tostring(game.JobId) .. ":" .. tostring(cleared) })
+                end
             end
             runEndFirstSeenAt = runEndFirstSeenAt or now
 
@@ -3048,7 +4038,7 @@ local function runDungeon()
             if stalledTooLong and Config.WebhookNotifyErrors and (now - runEndFirstSeenAt) >= 30 and (now - lastStallWebhookAt) >= 120 then
                 lastStallWebhookAt = now
                 sendWebhook("⚠️ RunEnd Stalled", string.format("Stuck on RunEnd for %ds; forcing replay/lobby retry.", math.floor(now - runEndFirstSeenAt)), "E69138",
-                    { { name = "Last Teleport Error", value = tostring(env.GrimwildsAutoLastTeleportError or "none"), inline = false } })
+                    { { name = "Last Teleport Error", value = tostring(env.GrimwildsAutoLastTeleportError or "none"), inline = false } }, { Ping = true })
             end
 
             if teleportFailedRecently or stalledTooLong then
@@ -3121,6 +4111,9 @@ local function runDungeon()
                     Bargain   = 15,
                 }
 
+                local whitelistKws = parseKeywordList(Config.BoonWhitelist)
+                local blacklistKws = parseKeywordList(Config.BoonBlacklist)
+
                 local bestSlotIndex = 1
                 local bestScore = -1e9
 
@@ -3142,6 +4135,20 @@ local function runDungeon()
 
                         local desc = tostring(boon.Description or "")
                         local stats = boon.Stats or {}
+                        local fullBoonSearch = (tostring(boon.Id or "") .. " " .. tostring(boon.Name or "") .. " " .. desc):lower()
+
+                        for _, wKw in ipairs(whitelistKws) do
+                            if fullBoonSearch:find(wKw, 1, true) then
+                                score = score + 500
+                                break
+                            end
+                        end
+                        for _, bKw in ipairs(blacklistKws) do
+                            if fullBoonSearch:find(bKw, 1, true) then
+                                score = score - 500
+                                break
+                            end
+                        end
 
                         if stats.Lifesteal or desc:find("Lifesteal") then
                             score = score + 35
@@ -3197,7 +4204,7 @@ local function runDungeon()
                     if pKind == "Legendary" or pKind == "Relic" then
                         local pName = type(picked) == "table" and picked.Boon and (picked.Boon.Name or picked.Boon.Id) or "Unknown"
                         sendWebhook("🌟 " .. tostring(pKind) .. " Boon Picked", "**" .. tostring(pName) .. "**\n" .. tostring(picked.Boon and picked.Boon.Description or ""):gsub("<[^>]+>", ""), "FF9900", nil,
-                            { DedupeKey = "Boon:" .. draftId })
+                            { DedupeKey = "Boon:" .. draftId, Ping = true })
                     end
                 end
                 pcall(boons.Choose, boons, bestSlotIndex)
@@ -3239,7 +4246,7 @@ local function runDungeon()
                     local relicId = type(relicPick.SlotIds) == "table" and relicPick.SlotIds[validSlot] or nil
                     local relicInfo = relicId and ItemsData and ItemsData[relicId]
                     sendWebhook("💎 Relic Claimed", "Picked up a relic: **" .. tostring((relicInfo and relicInfo.Name) or relicId or "Unknown") .. "**", "9900FF", nil,
-                        { DedupeKey = "Relic:" .. tostring(relicId) .. ":" .. tostring(GameFolder and GameFolder:GetAttribute("ZoneProgress")) })
+                        { DedupeKey = "Relic:" .. tostring(relicId) .. ":" .. tostring(GameFolder and GameFolder:GetAttribute("ZoneProgress")), Ping = true })
                 end
                 return true, 0.65
             end
@@ -3859,6 +4866,7 @@ local function runDungeon()
                 if type(partEntry) == "string" and partEntry ~= "" and partEntry ~= "Body" then
                     payload.Part = partEntry
                 end
+                applyHumanizedDelay()
                 local res = submitWithOvercharge(actId, info, mana, payload)
                 if res then
                     return res
@@ -4500,6 +5508,7 @@ local function runDungeon()
     end
 
     local function fireEventVoteOption(idx)
+        applyHumanizedDelay()
         pcall(function()
             PlayerRequest:FireServer("SetVote", idx)
         end)
@@ -4728,41 +5737,14 @@ local function runDungeon()
         end
 
         local mode = UI.VoteMode
-        if mode == "Oaths" then
-            local pickIdx = nil
-            if UI.Oaths then
-                if type(UI.Oaths.KeepIndex) == "number" then
-                    pickIdx = UI.Oaths.KeepIndex
-                elseif type(UI.Oaths.Cards) == "table" then
-                    for k in pairs(UI.Oaths.Cards) do
-                        if type(k) == "number" and (pickIdx == nil or k < pickIdx) then
-                            pickIdx = k
-                        end
-                    end
-                end
-                if pickIdx == nil and type(UI.Oaths.UnswornIndex) == "number" then
-                    pickIdx = UI.Oaths.UnswornIndex
-                end
+        if mode == "Oaths" or mode == "Omens" then
+            local pickIdx = 1
+            if mode == "Oaths" and UI.Oaths and type(UI.Oaths.KeepIndex) == "number" then
+                pickIdx = UI.Oaths.KeepIndex
             end
-            pickIdx = pickIdx or 1
             lastVoteAt = os.clock()
-            setStatus("Voting: Oaths #" .. tostring(pickIdx))
-            pcall(function()
-                PlayerRequest:FireServer("SetVote", pickIdx)
-            end)
-            return 0.6
-        elseif mode == "Omens" then
-            local pickIdx = nil
-            if UI.Omens and type(UI.Omens.Cards) == "table" then
-                for k in pairs(UI.Omens.Cards) do
-                    if type(k) == "number" and (pickIdx == nil or k < pickIdx) then
-                        pickIdx = k
-                    end
-                end
-            end
-            pickIdx = pickIdx or 1
-            lastVoteAt = os.clock()
-            setStatus("Voting: Omens #" .. tostring(pickIdx))
+            setStatus("Voting: " .. tostring(mode) .. " #" .. tostring(pickIdx))
+            applyHumanizedDelay()
             pcall(function()
                 PlayerRequest:FireServer("SetVote", pickIdx)
             end)
@@ -4771,9 +5753,19 @@ local function runDungeon()
 
         if mode == "Paths" and type(UI.PathCards) == "table" then
             local hpRatio = getUnitVitals()
-            local canPromoteClass = Config.AutoClassUpgrade and select(1, canUpgradeClass())
+            local subclassFeatureOn = (Config.PrioritizeSubclass ~= false) and (Config.AutoClassUpgrade ~= false)
+            local canPromoteClass = subclassFeatureOn and select(1, canUpgradeClass())
             local curClass = getCurrentClassName()
             local notAlreadyPromoted = not (type(ClassData) == "table" and ClassData[curClass] and type(ClassData[curClass].Parent) == "string")
+
+            -- Build rank lookup from user-defined Config.PathPriority: score = 100 - (rankIndex * 15)
+            local orderedPathTypes = normalizePathPriorityList(Config.PathPriority)
+            local rankScoreByCategory = {}
+            for rankIdx, catName in ipairs(orderedPathTypes) do
+                rankScoreByCategory[catName] = 100 - (rankIdx * 15)
+            end
+
+            local preset = tostring(Config.FarmPreset or "Balanced")
             local bestIndex = nil
             local bestScore = -1e9
             local bestReason = nil
@@ -4794,43 +5786,81 @@ local function runDungeon()
                     local cardDesc = tostring((descLbl and descLbl.Text) or ""):gsub("<[^>]+>", " ")
                     local combinedCardText = cardTitle .. " " .. cardDesc .. " " .. roomType
 
-                    local isClassUpgradeCard, targetSub = false, nil
-                    if Config.AutoClassUpgrade and notAlreadyPromoted and not isVeiled then
-                        isClassUpgradeCard, targetSub = matchesClassUpgradeText(combinedCardText)
+                    local isSubclassCard, targetSub = false, nil
+                    if subclassFeatureOn and notAlreadyPromoted and not isVeiled then
+                        local hitSub, subName = matchesClassUpgradeText(combinedCardText)
                         if roomType:find("CAIRN") and curClass == "Warrior" then
-                            isClassUpgradeCard = true
-                            targetSub = targetSub or "Berserker"
+                            hitSub = true
+                            subName = subName or "Berserker"
+                        end
+                        if hitSub and (canPromoteClass or preset == "Class Upgrade Rush" or cardDesc:lower():find("summons", 1, true) or roomType:find("CAIRN")) then
+                            isSubclassCard = true
+                            targetSub = subName
                         end
                     end
 
-                    local score = 65
-                    local cardReason = nil
-                    if isClassUpgradeCard and (canPromoteClass or cardDesc:lower():find("summons", 1, true) or roomType:find("CAIRN")) and hpRatio >= 0.30 then
-                        -- Highest priority over Fight/Gather/Event/Boss so eligible Class Trials are never missed!
-                        score = 220
-                        cardReason = "Voting: Class Upgrade (" .. tostring(targetSub or cardTitle) .. ") #" .. tostring(i)
+                    -- Classify card into one of: Subclass, Camp, Event, Gather, Fight, Boss, Veiled
+                    local category = "Fight"
+                    if isSubclassCard then
+                        category = "Subclass"
                     elseif isVeiled and roomType == "" then
-                        score = 45
-                    elseif roomType:find("CAMP") then
-                        score = (hpRatio < Config.CampPathThreshold) and 130 or 55
-                    elseif roomType:find("DESCENT") then
-                        score = 80
+                        category = "Veiled"
+                    elseif roomType:find("CAMP") or roomType:find("REST") then
+                        category = "Camp"
                     elseif roomType:find("BOSS") or roomType:find("GUARDIAN") or roomType:find("CAIRN") then
-                        score = (hpRatio < Config.AvoidBossThreshold) and 10 or 90
+                        category = "Boss"
                     elseif roomType:find("EVENT") or roomType:find("SHRINE") then
-                        score = 72
+                        category = "Event"
                     elseif roomType:find("GATHER") or roomType:find("CAVE") or roomType:find("DELVE") then
-                        score = 68
-                    elseif roomType:find("FIGHT") or roomType:find("ELITE") then
-                        score = 65
+                        category = "Gather"
+                    elseif roomType:find("DESCENT") then
+                        category = "Fight"
                     elseif isVeiled then
-                        score = 45
+                        category = "Veiled"
+                    end
+
+                    local score = rankScoreByCategory[category] or 40
+                    local cardReason = nil
+
+                    -- 1. Subclass Priority Bonus when PrioritizeSubclass & eligible
+                    if category == "Subclass" and hpRatio >= 0.30 then
+                        score = score + ((preset == "Class Upgrade Rush") and 200 or 160)
+                        cardReason = "Voting: Subclass (" .. tostring(targetSub or cardTitle) .. ") #" .. tostring(i)
+                    end
+
+                    -- 2. HP Threshold Adjustments (CampPathThreshold boost & AvoidBossThreshold penalty)
+                    if category == "Camp" then
+                        if hpRatio < Config.CampPathThreshold then
+                            score = score + 95
+                        elseif hpRatio >= 0.90 and orderedPathTypes[1] ~= "Camp" and preset ~= "Safe Survival" then
+                            score = score - 20
+                        end
+                    elseif category == "Boss" then
+                        if hpRatio < Config.AvoidBossThreshold then
+                            score = score - 85
+                        elseif preset == "Boss Rush" then
+                            score = score + 85
+                        end
+                    end
+
+                    if roomType:find("DESCENT") then
+                        score = score + ((preset == "Boss Rush" or preset == "Class Upgrade Rush") and 55 or 18)
+                    end
+
+                    -- 3. Optional FarmPreset nudges when user selected a specialized preset
+                    if preset == "Gather / Gold" then
+                        if category == "Gather" then score = score + 65 end
+                        if category == "Event" then score = score + 35 end
+                    elseif preset == "Safe Survival" then
+                        if category == "Camp" and hpRatio < 0.85 then score = score + 60 end
+                        if category == "Event" then score = score + 25 end
+                        if roomType:find("ELITE") then score = score - 35 end
                     end
 
                     if score > bestScore then
                         bestScore = score
                         bestIndex = i
-                        bestReason = cardReason
+                        bestReason = cardReason or string.format("Voting [%s]: %s (#%d)", preset, category, i)
                     end
                 end
             end
@@ -4838,6 +5868,7 @@ local function runDungeon()
             if bestIndex then
                 lastVoteAt = os.clock()
                 setStatus(bestReason or ("Voting: Path #" .. tostring(bestIndex)))
+                applyHumanizedDelay()
                 pcall(function()
                     PlayerRequest:FireServer("SetVote", bestIndex)
                 end)
@@ -4874,9 +5905,7 @@ local function runDungeon()
 
                     local function tryAcceptBountyRemote()
                         for slotIdx = 1, 3 do
-                            local okRem, remRes = pcall(function()
-                                return InteractRequest:InvokeServer("Interact", board, slotIdx)
-                            end)
+                            local okRem, remRes = invokeWithTimeout(InteractRequest, 4.5, "Interact", board, slotIdx)
                             if okRem and remRes then
                                 task.wait(0.20)
                                 return true
@@ -5187,9 +6216,7 @@ local function runDungeon()
                 statFlip = not statFlip
                 local statName = statFlip and profile.Primary or profile.Secondary
                 setStatus(state .. ": +1 " .. statName)
-                local okInv, spent = pcall(function()
-                    return RequestPlayer:InvokeServer("SpendStatPoint", statName)
-                end)
+                local okInv, spent = invokeWithTimeout(RequestPlayer, 4.5, "SpendStatPoint", statName)
                 if not (okInv and spent) then break end
                 task.wait(0.15)
             end
@@ -5880,6 +6907,154 @@ local function runDungeon()
     end
 
     -- ========================================================================
+    -- CAVE ESP PROVIDER (Highlights + Distance Labels + Trapped Forage Color!)
+    -- ========================================================================
+    DungeonEspProvider = function()
+        if not Config.DungeonEsp or not Running then
+            return
+        end
+
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local validTargets = {}
+
+        local function registerTarget(targetInst, partInst, labelTxt, color3)
+            if not (targetInst and targetInst.Parent and partInst and partInst.Parent) then
+                return
+            end
+            validTargets[targetInst] = {
+                Part = partInst,
+                Label = labelTxt,
+                Color = color3,
+            }
+        end
+
+        local intFolder = workspace:FindFirstChild("Interactables")
+        if intFolder then
+            for _, m in ipairs(intFolder:GetChildren()) do
+                if m:IsA("Model") and not hasBlockedNodeAttr(m) then
+                    local part = m:FindFirstChild("InteractionPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+                    if part then
+                        local ihObj = InteractableHandler and InteractableHandler.Interactables and InteractableHandler.Interactables[m]
+                        local kind = tostring(m:GetAttribute("Kind") or "")
+                        if m.Name == "Vein" then
+                            registerTarget(m, part, "Vein", Color3.fromRGB(77, 208, 225))
+                        elseif m.Name == "WebSack" or (m.Name == "Forage" and kind == "WebSack") then
+                            registerTarget(m, part, "WebSack", Color3.fromRGB(206, 147, 216))
+                        elseif m.Name == "Forage" then
+                            local isTrapped = (ihObj and (ihObj.CutPrompt ~= nil or ihObj.LureLoop ~= nil))
+                                or (m:FindFirstChild("CutPrompt", true) ~= nil)
+                            if isTrapped then
+                                registerTarget(m, part, "⚠️ Trapped Forage", Color3.fromRGB(255, 82, 82))
+                            else
+                                registerTarget(m, part, (kind ~= "" and ("Forage (" .. kind .. ")") or "Forage"), Color3.fromRGB(102, 187, 106))
+                            end
+                        elseif m.Name == "SecretWall" then
+                            local wp = m:FindFirstChild("WallPrompt")
+                            if not wp or wp:GetAttribute("Broken") ~= true then
+                                registerTarget(m, part, "Secret Wall", Color3.fromRGB(255, 213, 79))
+                            end
+                        elseif m.Name == "Secret" or m.Name == "Key" or m.Name == "RingSkeleton" then
+                            registerTarget(m, part, (kind ~= "" and (m.Name .. " (" .. kind .. ")") or m.Name), Color3.fromRGB(255, 213, 79))
+                        elseif m.Name == "CaveMouth" then
+                            if m:GetAttribute("Exit") == "Gate" then
+                                registerTarget(m, part, "Boss Gate", Color3.fromRGB(255, 64, 129))
+                            else
+                                registerTarget(m, part, "Cave Exit", Color3.fromRGB(79, 195, 247))
+                            end
+                        elseif GATHER_NODE_NAMES[m.Name] then
+                            registerTarget(m, part, m.Name, Color3.fromRGB(129, 199, 132))
+                        elseif matchesBossTriggerKeyword(m.Name) then
+                            registerTarget(m, part, "Boss: " .. m.Name, Color3.fromRGB(255, 82, 82))
+                        end
+                    end
+                end
+            end
+        end
+
+        local mapFolder = workspace:FindFirstChild("Map")
+        if mapFolder then
+            for _, desc in ipairs(mapFolder:GetDescendants()) do
+                if desc:IsA("ProximityPrompt") and desc.Enabled then
+                    local actLow = tostring(desc.ActionText or ""):lower()
+                    if actLow:find("knock", 1, true) or matchesBossTriggerKeyword(tostring(desc.ActionText) .. " " .. tostring(desc.ObjectText)) then
+                        local pPart = resolvePromptBasePart(desc, nil)
+                        if pPart and not hasBlockedNodeAttr(pPart) then
+                            local owner = desc:FindFirstAncestorOfClass("Model")
+                            if owner == workspace or owner == mapFolder then owner = nil end
+                            local lbl = (desc.ObjectText ~= "" and (desc.ActionText .. " " .. desc.ObjectText)) or desc.ActionText or "Boss Door"
+                            registerTarget(owner or pPart, pPart, "🚪 " .. lbl, Color3.fromRGB(255, 82, 82))
+                        end
+                    end
+                end
+            end
+        end
+
+        callWithIdentity(EXECUTOR_IDENTITY, function()
+            if not (EspContainer and EspContainer.Parent) then
+                local uiParent = getSafeUiParent()
+                if not uiParent then return end
+                local folderInst = Instance.new("Folder")
+                folderInst.Name = "GrimwildsEspContainer"
+                folderInst.Parent = uiParent
+                EspContainer = folderInst
+            end
+
+            for targetInst, rec in pairs(activeEspRecords) do
+                if not validTargets[targetInst] or not targetInst.Parent then
+                    if rec.Highlight and rec.Highlight.Parent then pcall(rec.Highlight.Destroy, rec.Highlight) end
+                    if rec.Billboard and rec.Billboard.Parent then pcall(rec.Billboard.Destroy, rec.Billboard) end
+                    activeEspRecords[targetInst] = nil
+                end
+            end
+
+            for targetInst, info in pairs(validTargets) do
+                local rec = activeEspRecords[targetInst]
+                if not rec then
+                    local hl = Instance.new("Highlight")
+                    hl.Adornee = targetInst
+                    hl.FillColor = info.Color
+                    hl.OutlineColor = info.Color
+                    hl.FillTransparency = 0.72
+                    hl.OutlineTransparency = 0.15
+                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    hl.Parent = EspContainer
+
+                    local bb = Instance.new("BillboardGui")
+                    bb.Adornee = info.Part
+                    bb.Size = UDim2.fromOffset(160, 28)
+                    bb.StudsOffset = Vector3.new(0, 2.8, 0)
+                    bb.AlwaysOnTop = true
+
+                    local txt = Instance.new("TextLabel")
+                    txt.Name = "Tag"
+                    txt.Size = UDim2.fromScale(1, 1)
+                    txt.BackgroundTransparency = 1
+                    txt.Font = Enum.Font.GothamBold
+                    txt.TextSize = 12
+                    txt.TextStrokeTransparency = 0.25
+                    txt.TextColor3 = info.Color
+                    txt.Parent = bb
+
+                    bb.Parent = EspContainer
+                    rec = { Highlight = hl, Billboard = bb, Label = txt }
+                    activeEspRecords[targetInst] = rec
+                end
+
+                local distTxt = ""
+                if hrp and info.Part and info.Part.Parent then
+                    local d = math.round((hrp.Position - info.Part.Position).Magnitude)
+                    distTxt = string.format(" [%dm]", d)
+                end
+                rec.Highlight.FillColor = info.Color
+                rec.Highlight.OutlineColor = info.Color
+                rec.Label.TextColor3 = info.Color
+                rec.Label.Text = info.Label .. distTxt
+            end
+        end)
+    end
+
+    -- ========================================================================
     -- MAIN DUNGEON TICK LOOP (RUNS AT GAME_SCRIPT_IDENTITY = 2)
     -- ========================================================================
     callWithIdentity(GAME_SCRIPT_IDENTITY, syncOwnedSkillDropdownIfChanged)
@@ -5892,6 +7067,15 @@ local function runDungeon()
             local cls = getClassProfile(activeChar)
             local _, hp, maxHp, mana, maxMana = getUnitVitals(activeChar)
             local state = ClientHandler.State
+
+            -- Track positive gold deltas across runs into SessionStats.TotalGoldEarned
+            local curRunGold = tonumber(LocalPlayer:GetAttribute("RunGoldEarned")) or 0
+            local prevRunGold = tonumber(SessionStats.LastObservedRunGold) or 0
+            if curRunGold > prevRunGold then
+                SessionStats.TotalGoldEarned = (tonumber(SessionStats.TotalGoldEarned) or 0) + (curRunGold - prevRunGold)
+            end
+            SessionStats.LastObservedRunGold = curRunGold
+
             setVitals(state or "Loading", cls, hp, maxHp, mana, maxMana)
 
             -- Immediately refresh owned skills dropdown whenever Class upgrades/changes!
@@ -5903,7 +7087,7 @@ local function runDungeon()
                 local newEntry = type(ClassData) == "table" and ClassData[cls]
                 if Config.WebhookNotifyRare and prevEntry and newEntry and newEntry.Parent == prevClass then
                     sendWebhook("⚔️ Class Upgraded!", string.format("**%s** → **%s**", tostring(prevClass), tostring(cls)), "00B3FF", nil,
-                        { DedupeKey = "ClassUp:" .. tostring(cls) })
+                        { DedupeKey = "ClassUp:" .. tostring(cls), Ping = true })
                 end
             end
 
@@ -5911,7 +7095,7 @@ local function runDungeon()
             local bossFlag = GameFolder and GameFolder:GetAttribute("BossFight") == true
             if bossFlag and not lastBossFightFlag and Config.WebhookNotifyRare then
                 sendWebhook("👹 Boss Fight", "Entering a boss encounter in " .. tostring(GameFolder:GetAttribute("Zone") or "the Wilds") .. ".", "CC0000", nil,
-                    { DedupeKey = "Boss:" .. tostring(game.JobId) .. ":" .. tostring(GameFolder:GetAttribute("ZoneProgress")) })
+                    { DedupeKey = "Boss:" .. tostring(game.JobId) .. ":" .. tostring(GameFolder:GetAttribute("ZoneProgress")), Ping = true })
             end
             lastBossFightFlag = bossFlag and true or false
             if runEndFirstSeenAt == nil and UI.RunEnd and UI.RunEnd.Root and not UI.RunEnd.Root.Visible then
@@ -5982,7 +7166,7 @@ local function runDungeon()
             consecutiveTickErrors = consecutiveTickErrors + 1
             if consecutiveTickErrors == 10 and Config.WebhookNotifyErrors then
                 sendWebhook("⚠️ Repeated Loop Errors", "Main loop failed 10 ticks in a row; watchdog is recovering.", "E06666",
-                    { { name = "Error", value = tostring(tickErr):sub(1, 900), inline = false } })
+                    { { name = "Error", value = tostring(tickErr):sub(1, 900), inline = false } }, { Ping = true })
             end
         else
             consecutiveTickErrors = 0
