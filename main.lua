@@ -913,12 +913,12 @@ local CLASS_PROFILES = {
     Warrior      = { Primary = "Strength",     Secondary = "Constitution", Archetype = "Physical" },
     Berserker    = { Primary = "Strength",     Secondary = "Constitution", Archetype = "Physical" },
     Brawler      = { Primary = "Strength",     Secondary = "Constitution", Archetype = "Physical" },
-    Devourer     = { Primary = "Strength",     Secondary = "Constitution", Archetype = "Physical" },
+    Devourer     = { Primary = "Strength",     Secondary = "Faith",        Archetype = "Physical" },
     Rogue        = { Primary = "Dexterity",    Secondary = "Constitution", Archetype = "Physical" },
     Mistwalker   = { Primary = "Dexterity",    Secondary = "Constitution", Archetype = "Physical" },
     Ranger       = { Primary = "Dexterity",    Secondary = "Constitution", Archetype = "Physical" },
     Wizard       = { Primary = "Intelligence", Secondary = "Constitution", Archetype = "Magic" },
-    Stormslinger = { Primary = "Intelligence", Secondary = "Constitution", Archetype = "Magic" },
+    Stormslinger = { Primary = "Dexterity",    Secondary = "Intelligence", Archetype = "Magic" },
     Soulwarden   = { Primary = "Intelligence", Secondary = "Constitution", Archetype = "Magic" },
     Priest       = { Primary = "Faith",        Secondary = "Constitution", Archetype = "Holy" },
     Paladin      = { Primary = "Strength",     Secondary = "Faith",        Archetype = "Holy" },
@@ -2354,7 +2354,7 @@ local function runDungeon()
     local ActionData, ItemsData, UpgradeData, GatherData, ClassData, WildsData
     local CampData, AwakenData, VendorsData, BountyData
     local EncountersFolder
-    local GameFolder, Remotes, PlayerRequest, RequestPlayer, InteractRequest
+    local GameFolder, Remotes, PlayerRequest, RequestPlayer, InteractRequest, WickerBargain
 
     -- Initialize all game modules under native game script identity (2)
     callWithIdentity(GAME_SCRIPT_IDENTITY, function()
@@ -2421,6 +2421,7 @@ local function runDungeon()
         PlayerRequest = Remotes:WaitForChild("PlayerRequest")
         RequestPlayer = Remotes:WaitForChild("RequestPlayer")
         InteractRequest = Remotes:WaitForChild("InteractRequest")
+        WickerBargain = Remotes:FindFirstChild("WickerBargain") or Remotes:WaitForChild("WickerBargain", 3)
     end)
 
     -- Live dungeon stats for Discord Webhook embeds
@@ -2717,7 +2718,10 @@ local function runDungeon()
             or "Warrior"
     end
 
-    -- Dynamic Class Upgrade Eligibility Checker supporting ALL classes via live ClassData & WildsData
+    -- Dynamic Class Upgrade Eligibility Checker supporting ALL classes via ClassData & WildsData.
+    -- NOTE (UNVERIFIED LIVE SERVER ATTRIBUTES): Permanent account mastery (`ChatLevel`) when playing a different
+    -- class than `ChatClass`, `Also` multi-class mastery gates, and server-side `Summons` / `Heirloom` attribute
+    -- names on `Character` / `LocalPlayer` are inferred with safe fallbacks and should be verified in a live run.
     local function canUpgradeClass(unit)
         local c = unit or LocalPlayer.Character
         local curClass = getCurrentClassName(c)
@@ -3184,10 +3188,12 @@ local function runDungeon()
             if stopped then return end
             stopped = true
             setSprinting(false)
-            pcall(function()
-                if ClickToMoveController and type(ClickToMoveController.CleanupPath) == "function" then
-                    ClickToMoveController:CleanupPath()
-                end
+            callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+                pcall(function()
+                    if ClickToMoveController and type(ClickToMoveController.CleanupPath) == "function" then
+                        ClickToMoveController:CleanupPath()
+                    end
+                end)
             end)
             pcall(function()
                 if hum and hum.Parent and hrp and hrp.Parent then
@@ -3283,26 +3289,31 @@ local function runDungeon()
         -- Activate native game sprint at start of walk (if AutoSprint is ON & not stealth-crouching)
         setSprinting(true)
 
-        -- 1. PRIMARY: Roblox Native ClickToMoveController:MoveTo(walkGoal, false, false)
+        -- 1. PRIMARY: Roblox Native ClickToMoveController:MoveTo(walkGoal, false, false) under GAME_SCRIPT_IDENTITY
         local ctmStarted = false
         local function startNativeClickToMove(goalVec)
             if not (ClickToMoveController and type(ClickToMoveController.MoveTo) == "function") then
                 return false
             end
-            pcall(function()
-                if type(ClickToMoveController.SetShowPath) == "function" then
-                    ClickToMoveController:SetShowPath(false)
+            local startedOk = false
+            callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+                pcall(function()
+                    if type(ClickToMoveController.SetShowPath) == "function" then
+                        ClickToMoveController:SetShowPath(false)
+                    end
+                    if type(ClickToMoveController.SetFailureAnimationEnabled) == "function" then
+                        ClickToMoveController:SetFailureAnimationEnabled(false)
+                    end
+                end)
+                local okM1, r1 = pcall(ClickToMoveController.MoveTo, ClickToMoveController, goalVec, false, false)
+                if okM1 and r1 == true then
+                    startedOk = true
+                    return
                 end
-                if type(ClickToMoveController.SetFailureAnimationEnabled) == "function" then
-                    ClickToMoveController:SetFailureAnimationEnabled(false)
-                end
+                local okM2, r2 = pcall(ClickToMoveController.MoveTo, ClickToMoveController, goalVec, false, true)
+                startedOk = (okM2 and r2 == true)
             end)
-            local okM1, r1 = pcall(ClickToMoveController.MoveTo, ClickToMoveController, goalVec, false, false)
-            if okM1 and r1 == true then
-                return true
-            end
-            local okM2, r2 = pcall(ClickToMoveController.MoveTo, ClickToMoveController, goalVec, false, true)
-            return (okM2 and r2 == true)
+            return startedOk
         end
 
         ctmStarted = startNativeClickToMove(walkGoal)
@@ -3326,10 +3337,12 @@ local function runDungeon()
                 if checkStuck(hrp.Position) then
                     -- Anti-Stuck: < 1.5 studs over 1.4s -> Jump + recompute ClickToMove once, then hand off to Pillar-Avoiding PathfindingService!
                     hum.Jump = true
-                    pcall(function()
-                        if ClickToMoveController.CleanupPath then
-                            ClickToMoveController:CleanupPath()
-                        end
+                    callWithIdentity(GAME_SCRIPT_IDENTITY, function()
+                        pcall(function()
+                            if ClickToMoveController.CleanupPath then
+                                ClickToMoveController:CleanupPath()
+                            end
+                        end)
                     end)
                     if ctmStuckRetries < 1 then
                         ctmStuckRetries = ctmStuckRetries + 1
@@ -3899,7 +3912,11 @@ local function runDungeon()
             local targetServerTime = struggleStart + (exactCenter * strugglePeriod)
             local serverNow = workspace:GetServerTimeNow()
 
-            if struggleId and not firedStruggleIds[struggleId] and serverNow >= (targetServerTime - 0.015) then
+            if struggleId
+                and not firedStruggleIds[struggleId]
+                and serverNow >= (struggleStart - 0.05)
+                and serverNow >= math.max(struggleStart, targetServerTime - 0.015)
+            then
                 firedStruggleIds[struggleId] = true
                 setStatus("Struggle QTE: Perfect Hit!")
                 pcall(function()
@@ -3908,7 +3925,7 @@ local function runDungeon()
             else
                 setStatus("Struggle QTE: Syncing Dial...")
             end
-            return true, 0.01
+            return true, 0.025
         end
 
         -- 1b. Foresight Feint QTE ("He Reads You" Boss Dial + Skill Switch)
@@ -3945,6 +3962,12 @@ local function runDungeon()
                     if altSkill then
                         setStatus("Foresight QTE: Switching -> " .. tostring(altSkill))
                         pcall(foresight.Grab, foresight, altSkill)
+                        if not fState.Sent and PlayerRequest then
+                            fState.Sent = true
+                            pcall(function()
+                                PlayerRequest:FireServer("FeintSwitch", fState.Id, altSkill, workspace:GetServerTimeNow())
+                            end)
+                        end
                     end
                 end
                 return true, 0.02
@@ -4260,6 +4283,11 @@ local function runDungeon()
                 local choice = (Config.BargainChoice == "Sell") and "Sell" or "Refuse"
                 setStatus("Bargain: " .. choice)
                 pcall(bargain.Choose, bargain, choice)
+                if bargain.Pick ~= choice and WickerBargain then
+                    pcall(function()
+                        WickerBargain:FireServer("Pick", choice)
+                    end)
+                end
                 return true, 0.65
             end
         end
@@ -4468,12 +4496,96 @@ local function runDungeon()
         return false
     end
 
+    local function getEnemyCoverGuard(enemyModel)
+        if not enemyModel then
+            return nil
+        end
+        local coverObj = enemyModel:FindFirstChild("CoverLink")
+        local guardModel = (coverObj and coverObj:IsA("ObjectValue")) and coverObj.Value or nil
+        if guardModel
+            and guardModel ~= enemyModel
+            and guardModel.Parent ~= nil
+            and not guardModel:GetAttribute("Dead")
+            and not guardModel:GetAttribute("Burrowed")
+            and not guardModel:GetAttribute("OffBoard")
+            and (guardModel:GetAttribute("Health") or 0) > 0
+        then
+            return guardModel
+        end
+        return nil
+    end
+
+    -- Resolves an active UI.AimRings selection via UI.AimRings:Pick(ring), prioritizing weakpoints over Body
+    local function tryResolveOpenAimRings(enemies, preferredOrder)
+        local aimRings = UI.AimRings
+        if not (Config.AutoMinigame and aimRings and type(aimRings.Pick) == "function" and type(aimRings.Rings) == "table") then
+            return false
+        end
+        local okPick, canPick = pcall(UI.CanPick, UI)
+        local okAlly, targetsAllies = pcall(UI.SelectedTargetsAllies, UI)
+        if not (okPick and canPick and UI.Selected and UI.Selected.Selection ~= nil and not (okAlly and targetsAllies)) then
+            return false
+        end
+
+        local enemyRankByOrder = {}
+        for rankIdx, e in ipairs(enemies or {}) do
+            enemyRankByOrder[e.Order] = rankIdx
+        end
+
+        local bestRing = nil
+        local bestScore = -1e9
+        for _, ring in pairs(aimRings.Rings) do
+            if type(ring) == "table" and ring.Model and ring.Order ~= nil then
+                local score = 0
+                if preferredOrder ~= nil and ring.Order == preferredOrder then
+                    score = score + 500
+                end
+                local eRank = enemyRankByOrder[ring.Order]
+                if eRank then
+                    score = score + (100 - eRank * 10)
+                end
+                local partName = tostring(ring.Part or "Body")
+                if partName ~= "Body" then
+                    local snap = ring.Model:GetAttribute("AimSnap" .. partName) == true
+                    local pips = tonumber(ring.Model:GetAttribute("AimRing" .. partName)) or 0
+                    if snap or pips > 0 then
+                        score = score + 80 + (pips * 20)
+                    else
+                        score = score + 10
+                    end
+                else
+                    score = score + 25
+                end
+                if score > bestScore then
+                    bestScore = score
+                    bestRing = ring
+                end
+            end
+        end
+
+        if bestRing then
+            setStatus("AimRings: Picking " .. tostring(bestRing.Part or "Body") .. " (#" .. tostring(bestRing.Order) .. ")")
+            pcall(aimRings.Pick, aimRings, bestRing)
+            return true
+        end
+        return false
+    end
+
     local function getSortedEnemies()
         local list = {}
         local folder = workspace:FindFirstChild("Enemies")
         if not folder then return list end
 
-        for _, enemy in ipairs(folder:GetChildren()) do
+        local protectingCounts = {}
+        local children = folder:GetChildren()
+        for _, enemy in ipairs(children) do
+            local guardModel = getEnemyCoverGuard(enemy)
+            if guardModel then
+                protectingCounts[guardModel] = (protectingCounts[guardModel] or 0) + 1
+            end
+        end
+
+        for _, enemy in ipairs(children) do
             local hp = enemy:GetAttribute("Health") or 0
             local order = enemy:GetAttribute("Order")
             if hp > 0
@@ -4484,16 +4596,24 @@ local function runDungeon()
             then
                 local okWard, ward = pcall(UI.GetWard, UI, enemy)
                 local effHp = hp + ((okWard and type(ward) == "number") and ward or 0)
+                local coverGuard = getEnemyCoverGuard(enemy)
                 table.insert(list, {
                     Model = enemy,
                     Order = order,
                     Health = hp,
                     EffHp = effHp,
+                    IsCovered = (coverGuard ~= nil),
+                    CoverGuard = coverGuard,
+                    ProtectingCount = protectingCounts[enemy] or 0,
                 })
             end
         end
 
         table.sort(list, function(a, b)
+            -- Always target exposed enemies (and active CoverLink protectors) before CoverLink-guarded units
+            if a.IsCovered ~= b.IsCovered then
+                return not a.IsCovered
+            end
             if Config.TargetPriority == "Strongest" then
                 if a.EffHp ~= b.EffHp then
                     return a.EffHp > b.EffHp
@@ -4502,6 +4622,9 @@ local function runDungeon()
                 if a.EffHp ~= b.EffHp then
                     return a.EffHp < b.EffHp
                 end
+            end
+            if a.ProtectingCount ~= b.ProtectingCount then
+                return a.ProtectingCount > b.ProtectingCount
             end
             return a.Order < b.Order
         end)
@@ -4517,7 +4640,7 @@ local function runDungeon()
         local lethal = {}
         local nonLethal = {}
         for _, e in ipairs(enemies) do
-            if e.EffHp <= effectiveDmg then
+            if (not e.IsCovered) and e.EffHp <= effectiveDmg then
                 table.insert(lethal, e)
             else
                 table.insert(nonLethal, e)
@@ -4966,6 +5089,15 @@ local function runDungeon()
         local riddleTargetOrder, isRiddleActive = getRiddlePlateTargetOrder()
         if isRiddleActive and riddleTargetOrder ~= nil then
             setStatus("RiddlePlate: Striking Sister #" .. tostring(riddleTargetOrder))
+        end
+
+        -- 0c. If an AimRings prompt is already open for a pending selection, resolve via UI.AimRings:Pick(ring)
+        if tryResolveOpenAimRings(enemies, riddleTargetOrder) then
+            task.wait(0.12)
+            if not UI:IsMyTurn() or UI.Queued ~= nil then
+                turnStartTime = nil
+                return Config.LoopInterval
+            end
         end
 
         -- 1. Ready Gear Skills (player unit only)
@@ -6109,9 +6241,7 @@ local function runDungeon()
                             setStatus("Camp: Awakening Tier III+ Gear...")
                             pcall(InventoryHandler.PlaceOnRoot, InventoryHandler, item)
                             task.wait(0.15)
-                            local okAwk, awkRes = pcall(function()
-                                return RequestPlayer:InvokeServer("Awaken", { Item = item.Instance })
-                            end)
+                            local okAwk, awkRes = invokeWithTimeout(RequestPlayer, 4.5, "Awaken", { Item = item.Instance })
                             task.wait(0.35)
                             if okAwk and awkRes then
                                 runAutoEquipPass(profile)
@@ -6120,7 +6250,11 @@ local function runDungeon()
                         end
                     end
                 end
-                pcall(InventoryHandler.CloseAwaken, InventoryHandler)
+                if type(InventoryHandler.HideAltar) == "function" then
+                    pcall(InventoryHandler.HideAltar, InventoryHandler)
+                elseif type(InventoryHandler.CloseAwaken) == "function" then
+                    pcall(InventoryHandler.CloseAwaken, InventoryHandler)
+                end
             end
         end
 
@@ -6222,24 +6356,48 @@ local function runDungeon()
             end
         end
 
-        -- 11. Ready Up
+        -- 11. Ready Up (Camp uses SetVote 1; Regroup uses UI.Regroup:Answer("Go") / PlayerRequest("Regroup", "Go"))
         if Config.AutoCampReady then
-            local alreadyVoted = false
-            if state == "Camp" and UI.Camp and type(UI.Camp.Votes) == "table" then
-                alreadyVoted = table.find(UI.Camp.Votes[1] or {}, LocalPlayer.Name) ~= nil
-            else
-                local okV, v = pcall(UI.GetPlayerVote, UI, LocalPlayer.Name)
-                alreadyVoted = (okV and v ~= nil)
-            end
+            if state == "Regroup" then
+                local regroupUI = UI.Regroup
+                local regState = regroupUI and (regroupUI.State or (type(regroupUI.Decode) == "function" and select(2, pcall(regroupUI.Decode, regroupUI))))
+                local openVote = type(regState) == "table" and regState.Vote or nil
+                local myUid = tostring(LocalPlayer.UserId)
+                local alreadyAnswered = openVote and type(openVote.Yes) == "table" and table.find(openVote.Yes, myUid) ~= nil
 
-            if not alreadyVoted and os.clock() - lastVoteAt >= 1.2 then
-                lastVoteAt = os.clock()
-                setStatus(state .. ": Readying Up...")
-                pcall(function()
-                    PlayerRequest:FireServer("SetVote", 1)
-                end)
+                if not alreadyAnswered and os.clock() - lastVoteAt >= 1.2 then
+                    lastVoteAt = os.clock()
+                    setStatus("Regroup: Readying Up ('Go')...")
+                    local voteKind = (openVote and openVote.Kind) or "Go"
+                    local voteTarget = openVote and openVote.Target or nil
+                    if regroupUI and type(regroupUI.Answer) == "function" then
+                        pcall(regroupUI.Answer, regroupUI, voteKind, voteTarget)
+                    else
+                        pcall(function()
+                            PlayerRequest:FireServer("Regroup", voteKind, voteTarget)
+                        end)
+                    end
+                else
+                    setStatus("Regroup: Ready (Waiting)")
+                end
             else
-                setStatus(state .. ": Ready (Waiting)")
+                local alreadyVoted = false
+                if UI.Camp and type(UI.Camp.Votes) == "table" then
+                    alreadyVoted = table.find(UI.Camp.Votes[1] or {}, LocalPlayer.Name) ~= nil
+                else
+                    local okV, v = pcall(UI.GetPlayerVote, UI, LocalPlayer.Name)
+                    alreadyVoted = (okV and v ~= nil)
+                end
+
+                if not alreadyVoted and os.clock() - lastVoteAt >= 1.2 then
+                    lastVoteAt = os.clock()
+                    setStatus("Camp: Readying Up...")
+                    pcall(function()
+                        PlayerRequest:FireServer("SetVote", 1)
+                    end)
+                else
+                    setStatus("Camp: Ready (Waiting)")
+                end
             end
         else
             setStatus(state .. ": Manual Ready")
