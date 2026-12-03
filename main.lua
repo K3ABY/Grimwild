@@ -1106,8 +1106,114 @@ local function createUI()
     SkillBridge.RefreshQueueLabel = refreshQueueDisplay
     SkillBridge.RefreshOwnedDropdown = refreshOwnedDropdownOptions
 
+    -- Fixes MacLib's upstream SliderBar & InputBox UIScale bug:
+    -- Upstream MacLib computes `(totalWidth - (padding + valW + nameW + 20)) / baseUIScale.Scale`
+    -- where `padding + 20` is NOT scaled by `baseUIScale.Scale` (shrinking slider bars to <= 0px when Scale < 1
+    -- or when built inside inactive hidden tabs) and omits `baseUIScale:GetPropertyChangedSignal("Scale")`.
+    local function patchMacLibSource(rawSrc)
+        if type(rawSrc) ~= "string" or rawSrc == "" then
+            return rawSrc
+        end
+        local src = rawSrc:gsub("\r\n", "\n")
+
+        local oldSliderBlock = table.concat({
+            "\t\t\t\t\tlocal function updateSliderBarSize()",
+            "\t\t\t\t\t\tlocal padding = sliderElementsUIListLayout.Padding.Offset",
+            "\t\t\t\t\t\tlocal sliderValueWidth = sliderValue.AbsoluteSize.X",
+            "\t\t\t\t\t\tlocal sliderNameWidth = sliderName.AbsoluteSize.X",
+            "\t\t\t\t\t\tlocal totalWidth = sliderElements.AbsoluteSize.X",
+            "",
+            "\t\t\t\t\t\tlocal newBarWidth = (totalWidth - (padding + sliderValueWidth + sliderNameWidth + 20)) / baseUIScale.Scale",
+            "\t\t\t\t\t\tsliderBar.Size = UDim2.new(sliderBar.Size.X.Scale, newBarWidth, sliderBar.Size.Y.Scale, sliderBar.Size.Y.Offset)",
+            "\t\t\t\t\tend",
+            "",
+            "\t\t\t\t\tupdateSliderBarSize()",
+            "",
+            "\t\t\t\t\tsliderName:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(updateSliderBarSize)",
+            "\t\t\t\t\tsection:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(updateSliderBarSize)",
+        }, "\n")
+
+        local newSliderBlock = table.concat({
+            "\t\t\t\t\tsliderElementsUIListLayout.Padding = UDim.new(0, 12)",
+            "\t\t\t\t\tsliderBar.Active = true",
+            "\t\t\t\t\tsliderBar.InputBegan:Connect(function(input)",
+            "\t\t\t\t\t\tif input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then",
+            "\t\t\t\t\t\t\tdragging = true",
+            "\t\t\t\t\t\t\tSetValue(input)",
+            "\t\t\t\t\t\tend",
+            "\t\t\t\t\tend)",
+            "\t\t\t\t\tsliderBar.InputEnded:Connect(function(input)",
+            "\t\t\t\t\t\tif input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then",
+            "\t\t\t\t\t\t\tdragging = false",
+            "\t\t\t\t\t\t\tif SliderFunctions.Settings.onInputComplete then",
+            "\t\t\t\t\t\t\t\tSliderFunctions.Settings.onInputComplete(finalValue)",
+            "\t\t\t\t\t\t\tend",
+            "\t\t\t\t\t\tend",
+            "\t\t\t\t\tend)",
+            "\t\t\t\t\tlocal function updateSliderBarSize()",
+            "\t\t\t\t\t\tlocal sc = math.max(baseUIScale.Scale, 0.05)",
+            "\t\t\t\t\t\tlocal padding = sliderElementsUIListLayout.Padding.Offset",
+            "\t\t\t\t\t\tlocal totalUnscaled = sliderElements.AbsoluteSize.X / sc",
+            "\t\t\t\t\t\tif totalUnscaled < 100 then totalUnscaled = 272 end",
+            "\t\t\t\t\t\tlocal valUnscaled = (sliderValue.AbsoluteSize.X > 0) and (sliderValue.AbsoluteSize.X / sc) or 41",
+            "\t\t\t\t\t\tlocal nameUnscaled = (sliderName.TextBounds.X > 0) and sliderName.TextBounds.X or (sliderName.AbsoluteSize.X / sc)",
+            "\t\t\t\t\t\tlocal newBarWidth = math.clamp(totalUnscaled - valUnscaled - nameUnscaled - padding - 16, 68, 175)",
+            "\t\t\t\t\t\tsliderBar.Size = UDim2.new(0, newBarWidth, 0, 3)",
+            "\t\t\t\t\tend",
+            "",
+            "\t\t\t\t\tupdateSliderBarSize()",
+            "",
+            "\t\t\t\t\tsliderName:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(updateSliderBarSize)",
+            "\t\t\t\t\tsliderName:GetPropertyChangedSignal(\"TextBounds\"):Connect(updateSliderBarSize)",
+            "\t\t\t\t\tsection:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(updateSliderBarSize)",
+            "\t\t\t\t\tbaseUIScale:GetPropertyChangedSignal(\"Scale\"):Connect(updateSliderBarSize)",
+        }, "\n")
+
+        local oldInputBlock = table.concat({
+            "\t\t\t\t\tlocal function checkSize()",
+            "\t\t\t\t\t\tlocal nameWidth = InputName.AbsoluteSize.X",
+            "\t\t\t\t\t\tlocal totalWidth = Input.AbsoluteSize.X",
+            "",
+            "\t\t\t\t\t\tlocal maxWidth = (totalWidth - nameWidth - 20) / baseUIScale.Scale",
+            "\t\t\t\t\t\tConstraint.MaxSize = Vector2.new(maxWidth, 9e9)",
+            "\t\t\t\t\tend",
+            "",
+            "\t\t\t\t\tcheckSize()",
+            "\t\t\t\t\tInputName:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(checkSize)",
+        }, "\n")
+
+        local newInputBlock = table.concat({
+            "\t\t\t\t\tlocal function checkSize()",
+            "\t\t\t\t\t\tlocal sc = math.max(baseUIScale.Scale, 0.05)",
+            "\t\t\t\t\t\tlocal totalUnscaled = Input.AbsoluteSize.X / sc",
+            "\t\t\t\t\t\tif totalUnscaled < 100 then totalUnscaled = 272 end",
+            "\t\t\t\t\t\tlocal nameUnscaled = (InputName.TextBounds.X > 0) and InputName.TextBounds.X or (InputName.AbsoluteSize.X / sc)",
+            "\t\t\t\t\t\tlocal maxWidth = math.max(95, totalUnscaled - nameUnscaled - 16)",
+            "\t\t\t\t\t\tConstraint.MinSize = Vector2.new(math.min(115, maxWidth), 21)",
+            "\t\t\t\t\t\tConstraint.MaxSize = Vector2.new(maxWidth, 9e9)",
+            "\t\t\t\t\tend",
+            "",
+            "\t\t\t\t\tcheckSize()",
+            "\t\t\t\t\tInputName:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(checkSize)",
+            "\t\t\t\t\tInputName:GetPropertyChangedSignal(\"TextBounds\"):Connect(checkSize)",
+            "\t\t\t\t\tsection:GetPropertyChangedSignal(\"AbsoluteSize\"):Connect(checkSize)",
+            "\t\t\t\t\tbaseUIScale:GetPropertyChangedSignal(\"Scale\"):Connect(checkSize)",
+        }, "\n")
+
+        local sIdx = src:find(oldSliderBlock, 1, true)
+        if sIdx then
+            src = src:sub(1, sIdx - 1) .. newSliderBlock .. src:sub(sIdx + #oldSliderBlock)
+        end
+        local iIdx = src:find(oldInputBlock, 1, true)
+        if iIdx then
+            src = src:sub(1, iIdx - 1) .. newInputBlock .. src:sub(iIdx + #oldInputBlock)
+        end
+        return src
+    end
+
     local okUI, uiErr = callWithIdentity(EXECUTOR_IDENTITY, function()
-        local MacLib = loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+        local rawMacSrc = game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt")
+        local MacLib = loadstring(patchMacLibSource(rawMacSrc))()
 
         pcall(function()
             MacLib:SetFolder("GrimwildsAuto")
