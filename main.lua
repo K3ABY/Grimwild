@@ -2792,6 +2792,7 @@ local function runDungeon()
     local runEndFirstSeenAt = nil
     local lastVoteAt = 0
     local turnStartTime = nil
+    local lastPartyBuffAt = {}
     local lastOwnedSignature = ""
     local triggerAttempts = setmetatable({}, { __mode = "k" })
 
@@ -3340,7 +3341,7 @@ local function runDungeon()
         "stay still", "freeze", "don't blink", "dont blink", "stop moving",
     }
     local BOSS_HAZARD_PART_KEYWORDS = {
-        "tell", "poison", "acid", "venom", "hazard", "danger", "aoe", "telegraph",
+        "tell", "vaelfx", "poison", "acid", "venom", "hazard", "danger", "aoe", "telegraph",
         "sweep", "tail", "slam", "puddle", "pool", "mire", "toxic",
         "warning", "strikezone", "killzone", "gaze", "hazardring", "poisonring",
     }
@@ -3374,6 +3375,7 @@ local function runDungeon()
         local okRP, inRP = pcall(UI.InRunPhase, UI)
         local hasLiveBossArena = (workspace:FindFirstChild("CrownFX") ~= nil)
             or (workspace:FindFirstChild("LightFX") ~= nil)
+            or (workspace:FindFirstChild("VaelFX") ~= nil)
             or (workspace:FindFirstChild("RootCrownArena") ~= nil)
         local bossActive = (okRP and inRP == true)
             or hasLiveBossArena
@@ -4587,6 +4589,19 @@ local function runDungeon()
             end
         end
 
+        -- 1b2. Auto-dismiss optional camp overlays (`FortuneDeck`, `EclipseForge`) & pause cleanly during boss cutscenes
+        if UI.FortuneDeck and UI.FortuneDeck.Root and UI.FortuneDeck.Root.Visible and type(UI.FortuneDeck.Close) == "function" then
+            pcall(UI.FortuneDeck.Close, UI.FortuneDeck)
+            return true, 0.15
+        end
+        if UI.EclipseForge and UI.EclipseForge.Root and UI.EclipseForge.Root.Visible and type(UI.EclipseForge.Close) == "function" then
+            pcall(UI.EclipseForge.Close, UI.EclipseForge)
+            return true, 0.15
+        end
+        if workspace:GetAttribute("CutsceneHold") == true then
+            return true, 0.15
+        end
+
         -- 1c. NPC / Shrine / Class-Trial Dialogue Modal (MainUI.Dialogue)
         local dlg = UI.Dialogue
         if (Config.AutoVoteEvents or Config.AutoClassUpgrade) and dlg and dlg.IsOpen and not dlg.Busy then
@@ -5195,8 +5210,9 @@ local function runDungeon()
                 if partName ~= "Body" then
                     local snap = ring.Model:GetAttribute("AimSnap" .. partName) == true
                     local pips = tonumber(ring.Model:GetAttribute("AimRing" .. partName)) or 0
-                    if snap or pips > 0 then
-                        score = score + 80 + (pips * 20)
+                    local isGlowing = (ring.Model:GetAttribute("Glowing") == partName)
+                    if isGlowing or snap or pips > 0 then
+                        score = score + 80 + (isGlowing and 40 or 0) + (pips * 20)
                     else
                         score = score + 10
                     end
@@ -5993,6 +6009,13 @@ local function runDungeon()
 
         local lowestAllyHpRatio = getLowestAllyHpRatio(livingAllies)
         local lowestPartyHpRatio = math.min(hpRatio, lowestAllyHpRatio)
+        -- Verified via live MCP (`UI:LivingAllies()` includes self, so #livingAllies == 1 in solo and >= 2 in 2P/party!)
+        local hasPartyAllies = (#livingAllies >= 2)
+        local NON_PROACTIVE_ALLY_ACTIONS = {
+            PassWardStone = true,
+            PassToken = true,
+            CutTheVein = true,
+        }
 
         local usableById = {}
         local reviveBucket = {}
@@ -6089,7 +6112,10 @@ local function runDungeon()
                     end
 
                     if specialReady then
-                        local isAllyOrPartyHeal = (info.AllyTarget == true or info.AllTargets == true or info.Blessings == true)
+                        local isAllyOrPartyHeal = (info.AllyTarget == true or info.Blessings == true or (info.AllTargets == true and (info.SelfCast == true or healAmt > 0 or info.AbsorbBase ~= nil)))
+                        local isPartyBuffSkill = isAllyOrPartyHeal
+                            and not (totalEstDmg > 0 and not info.AllyTarget)
+                            and not NON_PROACTIVE_ALLY_ACTIONS[actId]
                         local desc = {
                             Name = actId,
                             Info = info,
@@ -6097,6 +6123,7 @@ local function runDungeon()
                             TotalDmg = totalEstDmg,
                             Heal = healAmt,
                             CanHealAllies = isAllyOrPartyHeal,
+                            IsPartySupport = isPartyBuffSkill,
                             Score = 0,
                         }
                         usableById[actId] = desc
@@ -6107,7 +6134,8 @@ local function runDungeon()
                                 table.insert(reviveBucket, desc)
                             end
                         elseif (healAmt > 0 or info.Blessings) and (info.SelfCast or info.AllyTarget or info.AllTargets or info.Blessings) and not (totalEstDmg > 0 and not info.AllyTarget) then
-                            desc.Score = (info.Blessings and 110 or 160) + healAmt
+                            local partyHealBoost = (hasPartyAllies and isAllyOrPartyHeal) and 25 or 0
+                            desc.Score = (info.Blessings and 115 or 160) + healAmt + partyHealBoost
                             table.insert(healBucket, desc)
                             if info.Blessings then
                                 -- Bless also buffs damage (+20% Blessed) and cleanses debuffs when party is healthy
@@ -6129,10 +6157,33 @@ local function runDungeon()
                                     break
                                 end
                             end
+                            local gaugeBonus = 0
+                            local curFlow = tonumber(char:GetAttribute("Flow"))
+                            local curMist = tonumber(char:GetAttribute("Mist"))
+                            if curFlow ~= nil or curMist ~= nil then
+                                local lowDesc = (tostring(actId) .. " " .. tostring(info.Name or "") .. " " .. tostring(info.Description or "")):lower()
+                                if curFlow ~= nil then
+                                    local usesFlow = lowDesc:find("flow", 1, true) ~= nil
+                                    if curFlow >= 80 and (usesFlow or (info.Cooldown or 0) >= 2) then
+                                        gaugeBonus = gaugeBonus + (usesFlow and 26 or 12)
+                                    elseif curFlow < 50 and usesFlow then
+                                        gaugeBonus = gaugeBonus + 10
+                                    end
+                                end
+                                if curMist ~= nil then
+                                    local usesMist = lowDesc:find("mist", 1, true) ~= nil
+                                    if curMist >= 75 and (usesMist or (info.Cooldown or 0) >= 2) then
+                                        gaugeBonus = gaugeBonus + (usesMist and 26 or 12)
+                                    elseif curMist < 25 and usesMist then
+                                        gaugeBonus = gaugeBonus + 10
+                                    end
+                                end
+                            end
                             desc.Score = (totalEstDmg * aoeMultiplier * 10)
                                 + ((info.Cooldown or 0) * 6)
                                 + ((info.ManaCost or 0) * 0.25)
                                 + lethalBonus
+                                + gaugeBonus
                             table.insert(attackBucket, desc)
                             -- Hybrid attack + party heal (e.g. Priest Radiance in Mercy) also registers as emergency heal!
                             if healAmt > 0 and info.AllTargets then
@@ -6148,11 +6199,16 @@ local function runDungeon()
                                 or (vals.Absorb ~= nil)
                                 or (vals.Cut ~= nil)
                                 or (vals.Counter ~= nil)
-                            if isDefensiveShield and (info.SelfCast or info.AllTargets) then
-                                desc.Score = 90 + (tonumber(info.AbsorbBase) or 8) * 3 + (info.Cooldown or 0) * 4
+                            local partyBuffBoost = (hasPartyAllies and desc.IsPartySupport) and 45 or 0
+                            if isDefensiveShield and (info.SelfCast or info.AllTargets or info.AllyTarget) then
+                                desc.Score = 90 + (tonumber(info.AbsorbBase) or 8) * 3 + (info.Cooldown or 0) * 4 + partyBuffBoost
                                 table.insert(shieldBucket, desc)
+                                -- Party/ally defensive shields also qualify as proactive party support when party is present
+                                if hasPartyAllies and desc.IsPartySupport then
+                                    table.insert(buffBucket, desc)
+                                end
                             elseif not info.AllyTarget or #livingAllies > 0 then
-                                desc.Score = 30 + (info.AbsorbBase or 0) * 2 + (info.Cooldown or 0) * 4 + (info.ManaCost or 0) * 0.2
+                                desc.Score = 30 + (info.AbsorbBase or 0) * 2 + (info.Cooldown or 0) * 4 + (info.ManaCost or 0) * 0.2 + partyBuffBoost
                                 table.insert(buffBucket, desc)
                             end
                         end
@@ -6191,11 +6247,13 @@ local function runDungeon()
                     end
                 end
             end
-            if selfLow then
+            if selfLow or allyLow then
                 for _, sk in ipairs(shieldBucket) do
-                    setStatus("Combat: Shield/Counter -> " .. sk.Name)
-                    local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
-                    if res then return res end
+                    if selfLow or sk.CanHealAllies then
+                        setStatus((allyLow and not selfLow and "Combat: Party Shield -> " or "Combat: Shield/Counter -> ") .. sk.Name)
+                        local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                        if res then return res end
+                    end
                 end
             end
             return nil
@@ -6256,7 +6314,52 @@ local function runDungeon()
             if healRes then return handleCastOutcome(healRes) end
         end
 
-        -- 5. Smart Auto-Scoring Fallback (Offensive -> Support/Buff)
+        -- 5. Smart Auto-Scoring Fallback (Proactive Party Support in 2P/Party -> Offensive -> Buff)
+        -- Verified via MCP: `UI:LivingAllies()` includes self, so `hasPartyAllies` (`#livingAllies >= 2`) accurately detects 2P/party.
+        if hasPartyAllies and manaRatio >= 0.45 and #buffBucket > 0 then
+            local hasImmediateLethal = false
+            local topAtk = attackBucket[1]
+            if topAtk and topAtk.TotalDmg and topAtk.TotalDmg > 0 then
+                for _, e in ipairs(enemies) do
+                    if topAtk.TotalDmg >= e.EffHp then
+                        hasImmediateLethal = true
+                        break
+                    end
+                end
+            end
+            if not hasImmediateLethal then
+                local nowClock = os.clock()
+                local blessCap = (ActionData.Bless and ActionData.Bless.Values and tonumber(ActionData.Bless.Values.Cap)) or 3
+                for _, sk in ipairs(buffBucket) do
+                    if sk.IsPartySupport then
+                        local worthCasting = true
+                        if sk.Info.Blessings then
+                            worthCasting = false
+                            for _, ally in ipairs(livingAllies) do
+                                if typeof(ally) == "Instance" and not ally:GetAttribute("Dead") and (tonumber(ally:GetAttribute("Blessings")) or 0) < blessCap then
+                                    worthCasting = true
+                                    break
+                                end
+                            end
+                        elseif (sk.Info.Cooldown or 0) == 0 then
+                            local prevAt = lastPartyBuffAt[sk.Name] or 0
+                            if (nowClock - prevAt) < 8 then
+                                worthCasting = false
+                            end
+                        end
+                        if worthCasting then
+                            setStatus("Combat: Party Support -> " .. sk.Name)
+                            local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                            if res then
+                                lastPartyBuffAt[sk.Name] = nowClock
+                                return handleCastOutcome(res)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
         for _, sk in ipairs(attackBucket) do
             setStatus("Combat: " .. sk.Name .. " [" .. Config.TargetPriority .. "]")
             local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
@@ -6266,7 +6369,10 @@ local function runDungeon()
         for _, sk in ipairs(buffBucket) do
             setStatus("Combat: Buff -> " .. sk.Name)
             local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
-            if res then return handleCastOutcome(res) end
+            if res then
+                lastPartyBuffAt[sk.Name] = os.clock()
+                return handleCastOutcome(res)
+            end
         end
 
         -- 6. Safe Guard / Focus Fallback (LAST RESORT ONLY)
@@ -7358,6 +7464,8 @@ local function runDungeon()
         Feat = true,
         BountyBoard = true,
         CampStation = true,
+        ArmWrestleSeat = true,
+        LanternDock = true,
     }
     local BOSS_TRIGGER_KEYWORDS = {
         "door", "gate", "bell", "altar", "shrine", "lever", "summon", "boss",
@@ -7622,8 +7730,10 @@ local function runDungeon()
                 return
             end
 
-            local ownerInteractable = prompt:FindFirstAncestor("BountyBoard") or prompt:FindFirstAncestor("CampStation")
-            if ownerInteractable then
+            local ownerInteractable = prompt:FindFirstAncestor("BountyBoard")
+                or prompt:FindFirstAncestor("CampStation")
+                or prompt:FindFirstAncestor("ArmWrestleSeat")
+            if ownerInteractable or prompt:GetAttribute("LanternPrompt") ~= nil then
                 return
             end
 
