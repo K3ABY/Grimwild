@@ -176,7 +176,14 @@ local SessionStats = env.GrimwildsSessionStats
 
 local Running = true
 local Connections = {}
+local SpawnedThreads = {}
 local LoadedWindow = nil
+
+local function spawnManaged(fn)
+    local th = task.spawn(fn)
+    table.insert(SpawnedThreads, th)
+    return th
+end
 local MainWindowFrame = nil
 local FloatingToggleGui = nil
 local BlackScreenGui = nil
@@ -389,7 +396,18 @@ env.GrimwildsAutoCleanup = function()
         end
         Connections[i] = nil
     end
+    local currentThread = coroutine.running()
+    for i = #SpawnedThreads, 1, -1 do
+        local th = SpawnedThreads[i]
+        if th and th ~= currentThread and type(task.cancel) == "function" then
+            pcall(task.cancel, th)
+        end
+        SpawnedThreads[i] = nil
+    end
     callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(setfpscap) == "function" then
+            pcall(setfpscap, 60)
+        end
         if FloatingToggleGui and FloatingToggleGui.Parent then
             pcall(FloatingToggleGui.Destroy, FloatingToggleGui)
             FloatingToggleGui = nil
@@ -404,6 +422,7 @@ env.GrimwildsAutoCleanup = function()
         end
         if LoadedWindow and type(LoadedWindow.Unload) == "function" then
             pcall(LoadedWindow.Unload, LoadedWindow)
+            LoadedWindow = nil
         end
     end)
 end
@@ -2448,7 +2467,7 @@ local function createUI()
     if Config.FpsBoost then setFpsBoostEnabled(true) end
     if Config.BlackScreenAfk then setBlackScreenEnabled(true) end
 
-    task.spawn(function()
+    spawnManaged(function()
         while Running do
             if Config.Fullbright then
                 applyFullbrightOnce()
@@ -2930,22 +2949,47 @@ local function runDungeon()
         end
 
         local spec = specs[1]
-        local chatClass = LocalPlayer:GetAttribute("ChatClass")
-        local chatLevel = tonumber(LocalPlayer:GetAttribute("ChatLevel"))
-        local inRunLevel = tonumber(c and c:GetAttribute("Level")) or 1
-        local curDread = tonumber(GameFolder and GameFolder:GetAttribute("Dread")) or 0
+        local okAttr, chatClass, chatLevel, inRunLevel, curDread, charSummons, playerSummons = pcall(function()
+            local cc = LocalPlayer:GetAttribute("ChatClass")
+            local cl = tonumber(LocalPlayer:GetAttribute("ChatLevel"))
+            local rl = tonumber(c and c:GetAttribute("Level")) or 1
+            local dr = tonumber(GameFolder and GameFolder:GetAttribute("Dread")) or 0
+            local cs = c and (c:GetAttribute("Summons") or c:GetAttribute("Heirloom")) or nil
+            local ps = LocalPlayer:GetAttribute("Summons") or LocalPlayer:GetAttribute("Heirloom")
+            return cc, cl, rl, dr, cs, ps
+        end)
+        if not okAttr then
+            chatClass, chatLevel, inRunLevel, curDread, charSummons, playerSummons = nil, nil, 1, 0, nil, nil
+        end
 
-        local charSummons = c and (c:GetAttribute("Summons") or c:GetAttribute("Heirloom")) or nil
-        local playerSummons = LocalPlayer:GetAttribute("Summons")
         local hasSummonsFlag = (spec.SummonsId ~= nil)
             and (charSummons == spec.SummonsId or playerSummons == spec.SummonsId)
 
-        -- Mastery level check (ChatLevel reflects permanent Class Mastery Level for active ChatClass)
+        -- Mastery level check (falls back safely when ChatLevel is absent or reflects a different class)
         local masteryLevel = (chatLevel ~= nil and (chatClass == nil or chatClass == curClass)) and chatLevel or inRunLevel
-        local levelMet = (masteryLevel >= spec.RequiredClassLevel)
+        local levelMet = (chatLevel == nil and hasSummonsFlag) or (masteryLevel >= spec.RequiredClassLevel)
         local dreadMet = (curDread >= spec.RequiredDread) or hasSummonsFlag
 
-        local eligible = levelMet and dreadMet
+        -- Cross-class `Req.Also` check (UNVERIFIED attribute key on LocalPlayer: only enforces if replicated, never blocks when nil)
+        local alsoMet = true
+        local alsoUnverified = false
+        if type(spec.AlsoClassReqs) == "table" then
+            for reqCls, reqCnt in pairs(spec.AlsoClassReqs) do
+                if type(reqCls) == "string" and type(reqCnt) == "number" then
+                    local repLvl = tonumber(LocalPlayer:GetAttribute("ClassLevel_" .. reqCls))
+                        or tonumber(LocalPlayer:GetAttribute(reqCls .. "Level"))
+                    if repLvl ~= nil then
+                        if repLvl < reqCnt then
+                            alsoMet = false
+                        end
+                    else
+                        alsoUnverified = true
+                    end
+                end
+            end
+        end
+
+        local eligible = levelMet and dreadMet and alsoMet
         return eligible, {
             CurrentClass = curClass,
             TargetSubclass = spec.TargetId,
@@ -2962,7 +3006,12 @@ local function runDungeon()
             HasSummonsFlag = hasSummonsFlag,
             LevelMet = levelMet,
             DreadMet = dreadMet,
-            Reason = eligible and "Eligible" or ((not levelMet and "MasteryLevelBelowRequirement") or "DreadBelowRequirement"),
+            AlsoMet = alsoMet,
+            AlsoUnverified = alsoUnverified,
+            Reason = eligible and "Eligible"
+                or ((not levelMet and "MasteryLevelBelowRequirement")
+                or (not alsoMet and "SecondaryClassLevelBelowRequirement")
+                or "DreadBelowRequirement"),
         }
     end
     env.GrimwildsCanUpgradeClass = canUpgradeClass
@@ -3246,12 +3295,34 @@ local function runDungeon()
         return false
     end
 
+    local function isForesightStateActive()
+        local foresight = UI and UI.Foresight
+        local fState = (type(foresight) == "table") and foresight.State or nil
+        if type(fState) ~= "table" or fState.Id == nil then
+            return false
+        end
+        local serverNow = workspace:GetServerTimeNow()
+        if fState.Stage == "Dial" and not fState.Pressed then
+            local fStart = tonumber(fState.Start)
+            local fPeriod = tonumber(fState.Period) or 1.5
+            if fStart and serverNow <= (fStart + math.max(fPeriod, 0.2) * 2.5 + 1.5) then
+                return true
+            end
+        elseif fState.Stage == "Eye" and not fState.Sent then
+            local snapAt = tonumber(fState.SnapAt)
+            if not snapAt or serverNow <= (snapAt + 2.5) then
+                return true
+            end
+        end
+        return false
+    end
+
     local function isAnyBlockingMinigameActive(char)
         local c = char or LocalPlayer.Character
         if c and (c:GetAttribute("Carried") == true or c:GetAttribute("StruggleProgress") ~= nil) then
             return true
         end
-        if UI.Foresight and UI.Foresight.State ~= nil then
+        if isForesightStateActive() then
             return true
         end
         return isAnyGatherMinigameOpen()
@@ -3549,19 +3620,21 @@ local function runDungeon()
             walkGoal = computeWalkableStandPos(char, hrp.Position, targetPos, effectiveStop, watchInst)
 
             local waypoints = nil
-            local okPath, pathObj = pcall(function()
-                return PathfindingService:CreatePath({
-                    AgentRadius = 3.0,
-                    AgentHeight = 5.5,
-                    AgentCanJump = true,
-                })
-            end)
-            if okPath and pathObj then
-                local okComp = pcall(pathObj.ComputeAsync, pathObj, hrp.Position, walkGoal)
-                if okComp and pathObj.Status == Enum.PathStatus.Success then
-                    local okWp, wps = pcall(pathObj.GetWaypoints, pathObj)
-                    if okWp and type(wps) == "table" and #wps > 1 then
-                        waypoints = wps
+            for _, agentCfg in ipairs({
+                { AgentRadius = 3.0, AgentHeight = 5.5, AgentCanJump = true },
+                { AgentRadius = 1.75, AgentHeight = 5.0, AgentCanJump = true }, -- Narrow cave bridge/doorway fallback
+            }) do
+                local okPath, pathObj = pcall(function()
+                    return PathfindingService:CreatePath(agentCfg)
+                end)
+                if okPath and pathObj then
+                    local okComp = pcall(pathObj.ComputeAsync, pathObj, hrp.Position, walkGoal)
+                    if okComp and pathObj.Status == Enum.PathStatus.Success then
+                        local okWp, wps = pcall(pathObj.GetWaypoints, pathObj)
+                        if okWp and type(wps) == "table" and #wps > 1 then
+                            waypoints = wps
+                            break
+                        end
                     end
                 end
             end
@@ -3798,6 +3871,22 @@ local function runDungeon()
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local startInRange = (hrp and targetPos) and (computeDistanceToTarget(hrp.Position, targetPos) <= (stopDist + 2.0)) or false
 
+        local isCaveMouth = (model ~= nil and model.Name == "CaveMouth")
+        local expectedCaveLeaving = isCaveMouth and ((model:GetAttribute("Exit") == "Gate") and "Gate" or true) or nil
+
+        local function isCaveMouthAlreadyArmed()
+            if not isCaveMouth then
+                return false
+            end
+            local curLeave = LocalPlayer:GetAttribute("GatherLeaving")
+            return (curLeave ~= nil and curLeave ~= false) and (curLeave == expectedCaveLeaving or curLeave ~= leaveBefore)
+        end
+
+        -- Never re-trigger CaveMouth if GatherLeaving is already armed (prevents toggling exit OFF!)
+        if isCaveMouthAlreadyArmed() then
+            return true
+        end
+
         local function isInteractionSatisfied()
             if type(opts.CheckDone) == "function" and opts.CheckDone() then
                 return true
@@ -3814,7 +3903,7 @@ local function runDungeon()
             if explicitPrompt and (not explicitPrompt.Parent or explicitPrompt:GetAttribute("Broken") == true) then
                 return true
             end
-            if model and model.Name == "CaveMouth" and LocalPlayer:GetAttribute("GatherLeaving") ~= leaveBefore then
+            if isCaveMouthAlreadyArmed() then
                 return true
             end
             return false
@@ -3884,6 +3973,11 @@ local function runDungeon()
             -- Never increment triggerAttempts.count when walk aborted/timed out before reaching range!
             markOutOfRangeCooldown(attemptKey)
             return false
+        end
+
+        -- Guard CaveMouth one more time right before firing in-range so a late GatherLeaving sync never toggles it OFF
+        if isCaveMouthAlreadyArmed() then
+            return true
         end
 
         -- Character is confirmed in range: now record the attempt!
@@ -4079,8 +4173,14 @@ local function runDungeon()
     -- ========================================================================
     local function handleInterrupts()
         -- 1. WardenStruggle & CovenStruggle QTE (Real-Time Server-Synced Exact Center — Guaranteed "Great")
+        -- Reset firedStruggleIds as soon as carry/struggle ends so repeated carries reusing StruggleId=1,2... never stall!
         local char = LocalPlayer.Character
-        if Config.AutoStruggleQTE
+        local isCarriedNow = (char ~= nil and (char:GetAttribute("Carried") == true or char:GetAttribute("StruggleProgress") ~= nil))
+        if not isCarriedNow then
+            if next(firedStruggleIds) ~= nil then
+                table.clear(firedStruggleIds)
+            end
+        elseif Config.AutoStruggleQTE
             and char
             and char:GetAttribute("Carried") == true
             and char:GetAttribute("StruggleProgress") ~= nil
@@ -4095,7 +4195,7 @@ local function runDungeon()
             local targetServerTime = struggleStart + (exactCenter * strugglePeriod)
             local serverNow = workspace:GetServerTimeNow()
 
-            if struggleId
+            if struggleId ~= nil
                 and not firedStruggleIds[struggleId]
                 and serverNow >= (struggleStart - 0.05)
                 and serverNow >= math.max(struggleStart, targetServerTime - 0.015)
@@ -4111,49 +4211,61 @@ local function runDungeon()
             return true, 0.025
         end
 
-        -- 1b. Foresight Feint QTE ("He Reads You" Boss Dial + Skill Switch)
+        -- 1b. Foresight Feint QTE ("He Reads You" Boss Dial + Skill Switch — Defensively Guarded)
         local foresight = UI.Foresight
-        if Config.AutoMinigame and foresight and type(foresight.State) == "table" then
+        if Config.AutoMinigame and type(foresight) == "table" and type(foresight.State) == "table" then
             local fState = foresight.State
+            local fId = fState.Id
             local serverNow = workspace:GetServerTimeNow()
-            if fState.Stage == "Dial" and not fState.Pressed then
-                local fStart = tonumber(fState.Start) or 0
-                local fPeriod = math.max(tonumber(fState.Period) or 1, 0.1)
+            if fId ~= nil and fState.Stage == "Dial" and not fState.Pressed then
+                local fStart = tonumber(fState.Start)
+                local fPeriod = tonumber(fState.Period)
                 local fCentre = tonumber(fState.Centre) or 0.5
-                if serverNow >= (fStart + (fCentre * fPeriod) - 0.015) then
-                    fState.Pressed = true
-                    setStatus("Foresight QTE: Perfect Dial Read!")
-                    pcall(function()
-                        PlayerRequest:FireServer("FeintPress", fState.Id, fCentre)
-                    end)
-                else
-                    setStatus("Foresight QTE: Syncing Dial...")
-                end
-                return true, 0.01
-            elseif fState.Stage == "Eye" and not fState.Sent then
-                local snapAt = tonumber(fState.SnapAt) or serverNow
-                if serverNow >= snapAt then
-                    local owned = discoverOwnedActions(true)
-                    local altSkill = nil
-                    for _, actId in ipairs(owned) do
-                        local info = ActionData[actId]
-                        if actId ~= fState.Original and info and not info.Picks then
-                            altSkill = actId
-                            break
-                        end
-                    end
-                    if altSkill then
-                        setStatus("Foresight QTE: Switching -> " .. tostring(altSkill))
-                        pcall(foresight.Grab, foresight, altSkill)
-                        if not fState.Sent and PlayerRequest then
-                            fState.Sent = true
+                if fStart and fPeriod and fPeriod > 0 and serverNow <= (fStart + math.max(fPeriod, 0.2) * 2.5 + 1.5) then
+                    if serverNow >= math.max(fStart - 0.05, fStart + (fCentre * math.max(fPeriod, 0.1)) - 0.015) then
+                        fState.Pressed = true
+                        setStatus("Foresight QTE: Perfect Dial Read!")
+                        if PlayerRequest then
                             pcall(function()
-                                PlayerRequest:FireServer("FeintSwitch", fState.Id, altSkill, workspace:GetServerTimeNow())
+                                PlayerRequest:FireServer("FeintPress", fId, fCentre)
                             end)
                         end
+                    else
+                        setStatus("Foresight QTE: Syncing Dial...")
+                    end
+                    return true, 0.015
+                end
+            elseif fId ~= nil and fState.Stage == "Eye" and not fState.Sent then
+                local snapAt = tonumber(fState.SnapAt) or serverNow
+                if serverNow <= (snapAt + 2.5) then
+                    if serverNow >= snapAt then
+                        local owned = discoverOwnedActions(true)
+                        local altSkill = nil
+                        for _, actId in ipairs(owned) do
+                            local info = ActionData[actId]
+                            if actId ~= fState.Original and info and not info.Picks then
+                                altSkill = actId
+                                break
+                            end
+                        end
+                        if altSkill then
+                            setStatus("Foresight QTE: Switching -> " .. tostring(altSkill))
+                            if type(foresight.Grab) == "function" then
+                                pcall(foresight.Grab, foresight, altSkill)
+                            end
+                            if not fState.Sent and PlayerRequest then
+                                fState.Sent = true
+                                pcall(function()
+                                    PlayerRequest:FireServer("FeintSwitch", fId, altSkill, workspace:GetServerTimeNow())
+                                end)
+                            end
+                            return true, 0.02
+                        end
+                        -- If player has no alternate skill to switch to, do NOT block normal combat loop!
+                    else
+                        return true, 0.02
                     end
                 end
-                return true, 0.02
             end
         end
 
@@ -4237,9 +4349,16 @@ local function runDungeon()
             end
             runEndFirstSeenAt = runEndFirstSeenAt or now
 
-            -- If teleport failed or stalled > 10s, clear lock flags & force retry
+            -- Check party/replay ready state so PlayAgain is NOT spammed/toggled off when already "READY"!
+            local okBtnTitle, btnTitle = pcall(function()
+                return tostring(runEnd.Shake.LobbyHolder.PlayAgain.Title.Text or ""):upper()
+            end)
+            local alreadyReplayReady = (runEnd.ReplayLaunching == true)
+                or (okBtnTitle and (btnTitle == "READY" or btnTitle == "SETTING OUT"))
+
             local teleportFailedRecently = Config.AutoRecoverTeleport and (LastTeleportFailedAt > lastReplayAt)
-            local stalledTooLong = Config.AutoRecoverTeleport and ((now - lastReplayAt) >= 10.0) and ((now - runEndFirstSeenAt) >= 10.0)
+            local forceUnstickThreshold = alreadyReplayReady and 25.0 or 10.0
+            local stalledTooLong = Config.AutoRecoverTeleport and ((now - lastReplayAt) >= forceUnstickThreshold) and ((now - runEndFirstSeenAt) >= forceUnstickThreshold)
 
             if stalledTooLong and Config.WebhookNotifyErrors and (now - runEndFirstSeenAt) >= 30 and (now - lastStallWebhookAt) >= 120 then
                 lastStallWebhookAt = now
@@ -4253,7 +4372,12 @@ local function runDungeon()
                 pcall(UI.Teleporting, UI, false)
             end
 
-            if (now - lastReplayAt >= 2.2) or teleportFailedRecently then
+            if Config.AutoPlayAgain and alreadyReplayReady and not (teleportFailedRecently or stalledTooLong) then
+                setStatus("RunEnd: Ready (Waiting to set out)...")
+                return true, 0.6
+            end
+
+            if (now - lastReplayAt >= 2.5) or teleportFailedRecently then
                 lastReplayAt = now
                 if Config.AutoPlayAgain then
                     setStatus("RunEnd: Requesting Replay...")
@@ -4483,6 +4607,9 @@ local function runDungeon()
     --    Includes AimRings Multi-Part Boss Weakpoints, Silvereye RiddlePlate
     --    Solver, Gloomhang "Spotted" Eye Guard, OathSeal Rite & QuiverUI!
     -- ========================================================================
+    -- NOTE (UNVERIFIED `AimRing<Part> == 0` SEMANTICS): `0` renders 0/12 pips in AimRings UI and may represent
+    -- either an uncharged part or a broken/disabled weakpoint depending on encounter. Keep active weakpoints
+    -- (`AimSnap == true` or `AimRing > 0`) first, `Body` (`false`) second, and `AimRing == 0` / nil parts as fallback!
     local function getEnemyCandidateParts(enemyModel)
         if not enemyModel then
             return { false }
@@ -4597,6 +4724,8 @@ local function runDungeon()
         return nil, true
     end
 
+    -- NOTE (UNVERIFIED SERVER INTENT ATTRIBUTE): The exact enemy attribute name carrying Gloomhang / Thornseer's
+    -- "The Eye Opens" (`GloomhangEye`) telegraph must be verified live; attribute lookup is pcall-guarded safely.
     local function isGloomhangEyeOpening()
         if not Config.AutoMinigame then
             return false
@@ -4605,14 +4734,18 @@ local function runDungeon()
         if not folder then return false end
         for _, enemy in ipairs(folder:GetChildren()) do
             if (enemy:GetAttribute("Health") or 0) > 0 and not enemy:GetAttribute("Dead") then
-                for attrName, attrVal in pairs(enemy:GetAttributes()) do
-                    if type(attrVal) == "string" then
-                        local lowK = attrName:lower()
-                        local lowV = attrVal:lower()
-                        if (lowK:find("intent") or lowK:find("action") or lowK:find("move") or lowK:find("cast") or lowK:find("skill") or lowK:find("next"))
-                            and (lowV:find("gloomhangeye") or lowV:find("the eye opens") or lowV:find("eyeopens"))
-                        then
-                            return true
+                local okAttrs, attrs = pcall(enemy.GetAttributes, enemy)
+                if okAttrs and type(attrs) == "table" then
+                    for attrName, attrVal in pairs(attrs) do
+                        if type(attrName) == "string" and type(attrVal) == "string" then
+                            local lowK = attrName:lower()
+                            local lowV = attrVal:lower()
+                            if (lowK:find("intent", 1, true) or lowK:find("action", 1, true) or lowK:find("move", 1, true)
+                                or lowK:find("cast", 1, true) or lowK:find("skill", 1, true) or lowK:find("next", 1, true))
+                                and (lowV:find("gloomhangeye", 1, true) or lowV:find("the eye opens", 1, true) or lowV:find("eyeopens", 1, true))
+                            then
+                                return true
+                            end
                         end
                     end
                 end
@@ -5321,13 +5454,31 @@ local function runDungeon()
         local attackBucket = {}
         local buffBucket = {}
 
+        -- Safe `Hushed` status helper (checks `char:GetAttribute("Hushed") == actId` / CSV list + `Cooldowns[actId] > 0`)
+        local okHushed, rawHushed = pcall(char.GetAttribute, char, "Hushed")
+        local hushedSet = nil
+        if okHushed then
+            if type(rawHushed) == "string" and rawHushed ~= "" then
+                hushedSet = {}
+                for token in string.gmatch(rawHushed, "[^,]+") do
+                    local clean = token:gsub("^%s+", ""):gsub("%s+$", "")
+                    if clean ~= "" then
+                        hushedSet[clean] = true
+                    end
+                end
+            end
+        end
+
         for _, actId in ipairs(candidateIds) do
             local info = ActionData[actId]
             local cd = cooldowns[actId] or 0
+            local isHushedSkill = (hushedSet ~= nil and hushedSet[actId] == true)
+                or (okHushed and rawHushed == true and info ~= nil and (info.ManaCost or 0) > 0)
 
             local skipSkill = (info == nil)
                 or (info.Picks ~= nil)
                 or (cd > 0)
+                or isHushedSkill
                 or (info.PairOnly and #livingAllies < 2)
                 or (info.HealthCost and hp <= info.HealthCost)
 
@@ -5789,6 +5940,7 @@ local function runDungeon()
     local lastEventPromptSig = ""
     local lastVotedPromptSig = ""
     local lastTriedEventIdx = nil
+    local eventOptionTryCounts = {}
     local eventRejectedIndices = {}
 
     local function buildEventPromptSignature(choices)
@@ -5924,6 +6076,7 @@ local function runDungeon()
         if promptSig ~= lastEventPromptSig then
             lastEventPromptSig = promptSig
             lastTriedEventIdx = nil
+            table.clear(eventOptionTryCounts)
             table.clear(eventRejectedIndices)
         end
 
@@ -5936,11 +6089,16 @@ local function runDungeon()
             return Config.LoopInterval
         end
 
-        if now - lastVoteAt >= 0.80 then
-            -- If previous option on this exact prompt left GetPlayerVote == nil, server rejected it
-            -- (e.g., insufficient Gold / missing item requirement) -> mark rejected & advance to next option!
+        -- Use a slightly longer post-vote debounce in 3D Scene mode where GetPlayerVote / scene replication can lag,
+        -- and require >= 2 unacknowledged tries before temporarily deprioritizing an option (never permanently discarded!)
+        local voteRetryWindow = (UI.VoteMode == "Scene") and 1.45 or 0.95
+        if now - lastVoteAt >= voteRetryWindow then
             if lastVotedPromptSig == promptSig and lastTriedEventIdx ~= nil and (not okVote or myVote == nil) then
-                eventRejectedIndices[lastTriedEventIdx] = true
+                local tries = (eventOptionTryCounts[lastTriedEventIdx] or 0) + 1
+                eventOptionTryCounts[lastTriedEventIdx] = tries
+                if tries >= 2 then
+                    eventRejectedIndices[lastTriedEventIdx] = true
+                end
             end
 
             local availableChoices = {}
@@ -5950,6 +6108,7 @@ local function runDungeon()
                 end
             end
             if #availableChoices == 0 and #choices > 0 then
+                table.clear(eventOptionTryCounts)
                 table.clear(eventRejectedIndices)
                 availableChoices = choices
             end
@@ -7518,9 +7677,9 @@ local function runDungeon()
 end
 
 -- ============================================================================
--- ENTRYPOINT DISPATCH (NON-BLOCKING BACKGROUND THREAD)
+-- ENTRYPOINT DISPATCH (NON-BLOCKING MANAGED BACKGROUND THREAD)
 -- ============================================================================
-task.spawn(function()
+spawnManaged(function()
     if game.PlaceId == LOBBY_PLACE_ID then
         runLobby()
     elseif game.PlaceId == DUNGEON_PLACE_ID or ReplicatedStorage:FindFirstChild("GameFolder") then
