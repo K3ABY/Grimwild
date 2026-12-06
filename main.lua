@@ -5056,162 +5056,318 @@ local function runDungeon()
         local actId = desc.Name
         local info = desc.Info
 
-        -- Special Case A: KnifeVolley (info.Knives == true)
+        -- Special Case A: Rogue Fan of Blades (info.Knives == true via UI.KnifeVolley)
+        -- Verified from KnifeVolley module: Charges() = min(FanCharges, floor(Mana / KnifeMana)); Add(order) auto-submits
+        -- once Used() reaches Charges(); Submit() sends { Target = mostHitOrder, Knives = { [tostring(order)] = n } }.
         if info.Knives then
-            if not (Config.UseSpecialSkills and UI.KnifeVolley and #enemies > 0) then
-                return nil
-            end
             local kv = UI.KnifeVolley
-            pcall(kv.Clear, kv)
+            if not (Config.UseSpecialSkills and type(kv) == "table" and type(kv.Add) == "function" and #enemies > 0) then
+                return nil
+            end
+
+            local function kvCall(methodName, ...)
+                local fn = kv[methodName]
+                if type(fn) ~= "function" then
+                    return false, nil
+                end
+                return pcall(fn, kv, ...)
+            end
+            local function kvActive()
+                local ok, a = kvCall("Active")
+                return ok and a == true
+            end
+            local function kvUsed()
+                local ok, u = kvCall("Used")
+                return (ok and type(u) == "number") and u or 0
+            end
+            local function abortVolley()
+                kvCall("Clear")
+                pcall(UI.CancelSkillSelection, UI)
+            end
+
+            kvCall("Clear")
             pcall(UI.SelectDeckSkill, UI, actId)
-            task.wait(0.05)
-
-            local okAct, isActive = pcall(kv.Active, kv)
-            if not (okAct and isActive) then
-                pcall(UI.CancelSkillSelection, UI)
+            local pollDeadline = os.clock() + 0.24
+            while not kvActive() and os.clock() < pollDeadline do
+                task.wait(0.03)
+            end
+            if not kvActive() then
+                abortVolley()
                 return nil
             end
 
-            local okChg, charges = pcall(kv.Charges, kv)
-            charges = (okChg and type(charges) == "number") and charges or 0
-            local perCost = (info.Values and info.Values.KnifeMana) or 0
-            local maxAffordable = (perCost > 0) and math.floor((mana + 1e-6) / perCost) or charges
-            local throws = math.min(charges, maxAffordable)
-
+            local okChg, charges = kvCall("Charges")
+            charges = (okChg and type(charges) == "number") and math.floor(charges) or 0
+            local perCost = tonumber(info.Values and info.Values.KnifeMana) or 0
+            local throws = charges
+            if perCost > 0 then
+                throws = math.min(throws, math.floor((mana + 1e-6) / perCost))
+            end
             if throws <= 0 then
-                pcall(UI.CancelSkillSelection, UI)
-                pcall(kv.Clear, kv)
+                abortVolley()
                 return nil
             end
 
-            local orderedEnemies = orderTargetsForDamage(enemies, desc.EffectiveDmg)
+            -- Exposed enemies first (CoverLink-guarded units last)
+            local ordered = orderTargetsForDamage(enemies, desc.EffectiveDmg)
+            local targets = {}
+            for _, e in ipairs(ordered) do
+                if not e.IsCovered then
+                    table.insert(targets, e)
+                end
+            end
+            for _, e in ipairs(ordered) do
+                if e.IsCovered then
+                    table.insert(targets, e)
+                end
+            end
+
             local kvRiddleOrder, kvRiddleActive = getRiddlePlateTargetOrder()
             if kvRiddleActive then
                 if kvRiddleOrder == nil then
-                    pcall(UI.CancelSkillSelection, UI)
-                    pcall(kv.Clear, kv)
+                    abortVolley()
                     return nil
                 end
                 local onlyRiddle = {}
-                for _, e in ipairs(orderedEnemies) do
+                for _, e in ipairs(targets) do
                     if e.Order == kvRiddleOrder then
                         table.insert(onlyRiddle, e)
                     end
                 end
                 if #onlyRiddle > 0 then
-                    orderedEnemies = onlyRiddle
+                    targets = onlyRiddle
                 end
             end
-            local volleyDeadline = os.clock() + 3.5
+            if #targets == 0 then
+                abortVolley()
+                return nil
+            end
 
-            for startIdx = 1, #orderedEnemies do
-                if os.clock() >= volleyDeadline then break end
-                pcall(kv.Clear, kv)
-                if not UI.Selected or UI.Selected.Selection ~= actId then
-                    pcall(UI.SelectDeckSkill, UI, actId)
+            -- Focus-fire plan: spend just enough knives to finish each target, then spill over to the next one
+            local perKnife = math.max(tonumber(desc.EffectiveDmg) or tonumber(info.Damage) or 6, 1)
+            local plan = {}
+            local remaining = throws
+            for _, e in ipairs(targets) do
+                if remaining <= 0 then
+                    break
                 end
+                local need = math.clamp(math.ceil((tonumber(e.EffHp) or perKnife) / perKnife), 1, remaining)
+                for _ = 1, need do
+                    table.insert(plan, e.Order)
+                end
+                remaining = remaining - need
+            end
+            while remaining > 0 do
+                table.insert(plan, targets[1].Order)
+                remaining = remaining - 1
+            end
 
-                for t = 1, throws do
-                    local okStill, stillActive = pcall(kv.Active, kv)
-                    if not (okStill and stillActive) then
-                        break
+            local assigned = {}
+            local addedCount = 0
+            local submitted = false
+            for _, ord in ipairs(plan) do
+                if not kvActive() then
+                    submitted = (addedCount > 0)
+                    break
+                end
+                local usedBefore = kvUsed()
+                local okAdd = kvCall("Add", ord)
+                if okAdd then
+                    local usedAfter = kvUsed()
+                    local stillActive = kvActive()
+                    if usedAfter > usedBefore or not stillActive or (usedAfter == 0 and usedBefore > 0) then
+                        addedCount = addedCount + 1
+                        local key = tostring(ord)
+                        assigned[key] = (assigned[key] or 0) + 1
+                        if usedAfter == 0 then
+                            -- Add() reached the charge limit and auto-submitted (Submit() -> Clear() resets Used)
+                            submitted = true
+                            break
+                        end
                     end
-                    local targetEnemy = orderedEnemies[((startIdx + t - 2) % #orderedEnemies) + 1]
-                    pcall(kv.Add, kv, targetEnemy.Order)
                 end
+            end
 
-                local okRem, remActive = pcall(kv.Active, kv)
-                if okRem and remActive then
-                    local okUsed, usedCount = pcall(kv.Used, kv)
-                    if okUsed and (usedCount or 0) > 0 then
-                        pcall(kv.Submit, kv)
+            if not submitted and addedCount > 0 and kvActive() and kvUsed() > 0 then
+                local okSub, subRes = kvCall("Submit")
+                submitted = (okSub and subRes == true)
+            end
+
+            if not submitted and addedCount > 0 then
+                -- Fallback: Submit() returned falsy -> send the same payload KnifeVolley:Submit() builds
+                local mainTarget, best = nil, -1
+                for key, n in pairs(assigned) do
+                    if n > best then
+                        best = n
+                        mainTarget = tonumber(key)
                     end
                 end
+                kvCall("Clear")
+                local okFb, fbRes = pcall(UI.SubmitSelection, UI, {
+                    User = "Player",
+                    SelectionType = "Action",
+                    Selection = actId,
+                    Target = mainTarget,
+                    Knives = assigned,
+                })
+                submitted = (okFb and fbRes ~= nil and fbRes ~= false)
+            end
 
+            if submitted then
+                setStatus(string.format("Combat: Fan of Blades x%d", addedCount))
                 task.wait(0.08)
-                if not UI:IsMyTurn() or UI.Queued ~= nil then
-                    pcall(kv.Clear, kv)
-                    return true
-                end
+                kvCall("Clear")
+                return true
             end
 
-            pcall(UI.CancelSkillSelection, UI)
-            pcall(kv.Clear, kv)
+            abortVolley()
             return nil
         end
 
-        -- Special Case B: BlessVolley (info.Blessings == true)
+        -- Special Case B: Priest Bless (info.Blessings == true via UI.BlessVolley)
+        -- Verified from BlessVolley module: Charges() = min(BlessCharges, floor(Mana / BlessMana)); per-ally cap = Bless.Values.Cap;
+        -- Add(order) auto-submits at the charge limit; Submit() sends { Target = topOrder, Blessings = { [tostring(order)] = n } }.
         if info.Blessings then
-            if not (Config.UseSpecialSkills and UI.BlessVolley and #livingAllies > 0) then
-                return nil
-            end
             local bv = UI.BlessVolley
-            pcall(bv.Clear, bv)
+            if not (Config.UseSpecialSkills and type(bv) == "table" and type(bv.Add) == "function") then
+                return nil
+            end
+
+            local function bvCall(methodName, ...)
+                local fn = bv[methodName]
+                if type(fn) ~= "function" then
+                    return false, nil
+                end
+                return pcall(fn, bv, ...)
+            end
+            local function bvActive()
+                local ok, a = bvCall("Active")
+                return ok and a == true
+            end
+            local function bvUsed()
+                local ok, u = bvCall("Used")
+                return (ok and type(u) == "number") and u or 0
+            end
+            local function abortBless()
+                bvCall("Clear")
+                pcall(UI.CancelSkillSelection, UI)
+            end
+
+            -- Candidate pool: living allies + the deck unit itself (Bless can target yourself)
+            local pool = table.clone(livingAllies)
+            local okDc, deckUnit = pcall(UI.DeckCharacter, UI)
+            if okDc and typeof(deckUnit) == "Instance" and deckUnit:GetAttribute("Order") ~= nil and not table.find(pool, deckUnit) then
+                table.insert(pool, deckUnit)
+            end
+            if #pool == 0 then
+                return nil
+            end
+
+            bvCall("Clear")
             pcall(UI.SelectDeckSkill, UI, actId)
-            task.wait(0.05)
-
-            local okAct, isActive = pcall(bv.Active, bv)
-            if not (okAct and isActive) then
-                pcall(UI.CancelSkillSelection, UI)
+            local pollDeadline = os.clock() + 0.24
+            while not bvActive() and os.clock() < pollDeadline do
+                task.wait(0.03)
+            end
+            if not bvActive() then
+                abortBless()
                 return nil
             end
 
-            local okChg, charges = pcall(bv.Charges, bv)
-            charges = (okChg and type(charges) == "number") and charges or 0
-            local perCost = (info.Values and info.Values.BlessMana) or 0
-            local maxAffordable = (perCost > 0) and math.floor((mana + 1e-6) / perCost) or charges
-            local count = math.min(charges, maxAffordable)
-
+            local okChg, charges = bvCall("Charges")
+            charges = (okChg and type(charges) == "number") and math.floor(charges) or 0
+            local perCost = tonumber(info.Values and info.Values.BlessMana) or 0
+            local count = charges
+            if perCost > 0 then
+                count = math.min(count, math.floor((mana + 1e-6) / perCost))
+            end
             if count <= 0 then
-                pcall(UI.CancelSkillSelection, UI)
-                pcall(bv.Clear, bv)
+                abortBless()
                 return nil
             end
 
-            local sortedAllies = table.clone(livingAllies)
-            table.sort(sortedAllies, function(a, b)
-                local ra = (a:GetAttribute("Health") or 1) / math.max(a:GetAttribute("MaxHealth") or 1, 1)
-                local rb = (b:GetAttribute("Health") or 1) / math.max(b:GetAttribute("MaxHealth") or 1, 1)
+            table.sort(pool, function(a, b)
+                local ra = (tonumber(a:GetAttribute("Health")) or 1) / math.max(tonumber(a:GetAttribute("MaxHealth")) or 1, 1)
+                local rb = (tonumber(b:GetAttribute("Health")) or 1) / math.max(tonumber(b:GetAttribute("MaxHealth")) or 1, 1)
                 return ra < rb
             end)
 
-            local cap = (info.Values and info.Values.Cap) or 3
+            local cap = tonumber(info.Values and info.Values.Cap) or 3
+            local assigned = {}
+            local addedCount = 0
+            local submitted = false
             for _ = 1, count do
-                local okStill, stillActive = pcall(bv.Active, bv)
-                if not (okStill and stillActive) then
+                if not bvActive() then
+                    submitted = (addedCount > 0)
                     break
                 end
-                local addedOne = false
-                for _, ally in ipairs(sortedAllies) do
+                -- Spread Blessings: pick the ally with the fewest Blessings (ties -> lowest HP first)
+                local pick, pickCur = nil, math.huge
+                for _, ally in ipairs(pool) do
                     local order = ally:GetAttribute("Order")
-                    local curBless = (ally:GetAttribute("Blessings") or 0) + ((bv.Assigned and bv.Assigned[order]) or 0)
-                    if order ~= nil and curBless < cap then
-                        pcall(bv.Add, bv, order)
-                        addedOne = true
-                        break
+                    if order ~= nil then
+                        local cur = (tonumber(ally:GetAttribute("Blessings")) or 0) + (assigned[tostring(order)] or 0)
+                        if cur < cap and cur < pickCur then
+                            pick = ally
+                            pickCur = cur
+                        end
                     end
                 end
-                if not addedOne then break end
-            end
-
-            local okRem, remActive = pcall(bv.Active, bv)
-            if okRem and remActive then
-                local okUsed, usedCount = pcall(bv.Used, bv)
-                if okUsed and (usedCount or 0) > 0 then
-                    pcall(bv.Submit, bv)
+                if not pick then
+                    break
+                end
+                local order = pick:GetAttribute("Order")
+                local usedBefore = bvUsed()
+                local okAdd = bvCall("Add", order)
+                if not okAdd then
+                    break
+                end
+                local usedAfter = bvUsed()
+                if usedAfter > usedBefore or not bvActive() or (usedAfter == 0 and usedBefore > 0) then
+                    addedCount = addedCount + 1
+                    local key = tostring(order)
+                    assigned[key] = (assigned[key] or 0) + 1
+                    if usedAfter == 0 then
+                        submitted = true
+                        break
+                    end
+                else
+                    break
                 end
             end
 
-            task.wait(0.08)
-            local okAfter, stillAfter = pcall(bv.Active, bv)
-            if okAfter and stillAfter then
-                pcall(UI.CancelSkillSelection, UI)
-                pcall(bv.Clear, bv)
+            if not submitted and addedCount > 0 and bvActive() and bvUsed() > 0 then
+                local okSub, subRes = bvCall("Submit")
+                submitted = (okSub and subRes == true)
             end
 
-            if not UI:IsMyTurn() or UI.Queued ~= nil then
+            if not submitted and addedCount > 0 then
+                local mainTarget, best = nil, -1
+                for key, n in pairs(assigned) do
+                    if n > best then
+                        best = n
+                        mainTarget = tonumber(key)
+                    end
+                end
+                bvCall("Clear")
+                local okFb, fbRes = pcall(UI.SubmitSelection, UI, {
+                    User = "Player",
+                    SelectionType = "Action",
+                    Selection = actId,
+                    Target = mainTarget,
+                    Blessings = assigned,
+                })
+                submitted = (okFb and fbRes ~= nil and fbRes ~= false)
+            end
+
+            if submitted then
+                setStatus(string.format("Combat: Bless x%d", addedCount))
+                task.wait(0.08)
+                bvCall("Clear")
                 return true
             end
+
+            abortBless()
             return nil
         end
 
@@ -5360,7 +5516,7 @@ local function runDungeon()
             return Config.LoopInterval
         end
 
-        local hpRatio, hp, _, mana, maxMana = getUnitVitals(char)
+        local hpRatio, hp, maxHp, mana, maxMana = getUnitVitals(char)
         if not isMyTurn and canQueueNow and UI.PlanningMana then
             local okPlan, planMana = pcall(UI.PlanningMana, UI, char)
             if okPlan and type(planMana) == "number" then
@@ -5447,6 +5603,66 @@ local function runDungeon()
         local okFal, fallenAllies = pcall(UI.FallenAllies, UI)
         fallenAllies = (okFal and type(fallenAllies) == "table") and fallenAllies or {}
 
+        local function getLowestAllyHpRatio(alliesList)
+            local lowest = 1.0
+            for _, ally in ipairs(alliesList or {}) do
+                if typeof(ally) == "Instance" and not ally:GetAttribute("Dead") then
+                    local aHp = tonumber(ally:GetAttribute("Health"))
+                    local aMax = tonumber(ally:GetAttribute("MaxHealth"))
+                    if aHp and aMax and aMax > 0 then
+                        local r = aHp / aMax
+                        if r < lowest then
+                            lowest = r
+                        end
+                    end
+                end
+            end
+            return lowest
+        end
+
+        local function extractSkillHealAmount(infoTbl, unitMaxHp)
+            if type(infoTbl) ~= "table" then
+                return 0
+            end
+            local refMaxHp = math.max(tonumber(unitMaxHp) or 100, 1)
+            local direct = tonumber(infoTbl.Heal) or tonumber(infoTbl.HealBase)
+            if direct and direct > 0 then
+                return direct
+            end
+            local share = tonumber(infoTbl.HealShare)
+            if share and share > 0 then
+                local frac = (share > 1) and (share / 100) or share
+                return refMaxHp * frac
+            end
+            local vals = type(infoTbl.Values) == "table" and infoTbl.Values or nil
+            if vals then
+                local vDirect = tonumber(vals.HealBase) or tonumber(vals.Amount)
+                if vDirect and vDirect > 0 then
+                    return vDirect
+                end
+                local vPct = tonumber(vals.HealPercent)
+                if vPct and vPct > 0 then
+                    local frac = (vPct > 1) and (vPct / 100) or vPct
+                    return refMaxHp * frac
+                end
+                if type(vals.Heal) == "number" and vals.Heal > 0 then
+                    return (vals.Heal <= 1) and (refMaxHp * vals.Heal) or vals.Heal
+                elseif type(vals.Heal) == "string" then
+                    local lead = tonumber(vals.Heal:match("^(%d+%.?%d*)"))
+                    if lead and lead > 0 then
+                        if vals.Heal:find("%%", 1, true) then
+                            return refMaxHp * (lead / 100)
+                        end
+                        return lead
+                    end
+                end
+            end
+            return 0
+        end
+
+        local lowestAllyHpRatio = getLowestAllyHpRatio(livingAllies)
+        local lowestPartyHpRatio = math.min(hpRatio, lowestAllyHpRatio)
+
         local usableById = {}
         local reviveBucket = {}
         local healBucket = {}
@@ -5503,7 +5719,10 @@ local function runDungeon()
                 if okCost and type(costTbl) == "table" then
                     isAffordable = (costTbl.Affordable == true)
                 else
-                    isAffordable = (mana >= (info.ManaCost or 0))
+                    local curRage = tonumber(char:GetAttribute("Rage")) or 0
+                    local rageOk = (not info.RageCost or curRage >= info.RageCost)
+                        and (not info.RageMin or curRage >= info.RageMin)
+                    isAffordable = (mana >= (info.ManaCost or 0)) and rageOk
                 end
 
                 if isAffordable and specialReady then
@@ -5513,11 +5732,11 @@ local function runDungeon()
                         or tonumber(info.Hits)
                         or 1
                     local totalEstDmg = baseEffDmg * math.max(multiHits, 1)
-                    local healAmt = info.Heal or info.HealBase or 0
+                    local healAmt = extractSkillHealAmount(info, maxHp)
 
                     if info.Knives and UI.KnifeVolley then
                         local okCh, ch = pcall(UI.KnifeVolley.Charges, UI.KnifeVolley)
-                        local charges = (okCh and type(ch) == "number") and charges or 0
+                        local charges = (okCh and type(ch) == "number") and ch or 0
                         local perCost = (info.Values and info.Values.KnifeMana) or 0
                         local throws = math.min(charges, perCost > 0 and math.floor((mana + 1e-6) / perCost) or charges)
                         if throws <= 0 then
@@ -5528,7 +5747,7 @@ local function runDungeon()
                         end
                     elseif info.Blessings and UI.BlessVolley then
                         local okCh, ch = pcall(UI.BlessVolley.Charges, UI.BlessVolley)
-                        local charges = (okCh and type(ch) == "number") and charges or 0
+                        local charges = (okCh and type(ch) == "number") and ch or 0
                         local perCost = (info.Values and info.Values.BlessMana) or 0
                         local count = math.min(charges, perCost > 0 and math.floor((mana + 1e-6) / perCost) or charges)
                         if count <= 0 then
@@ -5539,12 +5758,14 @@ local function runDungeon()
                     end
 
                     if specialReady then
+                        local isAllyOrPartyHeal = (info.AllyTarget == true or info.AllTargets == true or info.Blessings == true)
                         local desc = {
                             Name = actId,
                             Info = info,
                             EffectiveDmg = baseEffDmg,
                             TotalDmg = totalEstDmg,
                             Heal = healAmt,
+                            CanHealAllies = isAllyOrPartyHeal,
                             Score = 0,
                         }
                         usableById[actId] = desc
@@ -5554,9 +5775,13 @@ local function runDungeon()
                                 desc.Score = 200 + healAmt
                                 table.insert(reviveBucket, desc)
                             end
-                        elseif (healAmt > 0 or info.Blessings) and (info.SelfCast or info.AllyTarget or info.AllTargets or info.Blessings) then
-                            desc.Score = 150 + healAmt
+                        elseif (healAmt > 0 or info.Blessings) and (info.SelfCast or info.AllyTarget or info.AllTargets or info.Blessings) and not (totalEstDmg > 0 and not info.AllyTarget) then
+                            desc.Score = (info.Blessings and 110 or 160) + healAmt
                             table.insert(healBucket, desc)
+                            if info.Blessings then
+                                -- Bless also buffs damage (+20% Blessed) and cleanses debuffs when party is healthy
+                                table.insert(buffBucket, desc)
+                            end
                         elseif totalEstDmg > 0 and not info.AllyTarget then
                             local aoeMultiplier = 1.0
                             if #enemies >= 2 then
@@ -5578,6 +5803,10 @@ local function runDungeon()
                                 + ((info.ManaCost or 0) * 0.25)
                                 + lethalBonus
                             table.insert(attackBucket, desc)
+                            -- Hybrid attack + party heal (e.g. Priest Radiance in Mercy) also registers as emergency heal!
+                            if healAmt > 0 and info.AllTargets then
+                                table.insert(healBucket, desc)
+                            end
                         elseif actId == "ManaSiphon" and manaRatio < 0.45 and totalEnemyHp > 18 then
                             -- Wizard Arcane Overflow: restore mana when starved so high-impact spells stay online
                             desc.Score = (mana < 18) and 135 or 95
@@ -5609,15 +5838,19 @@ local function runDungeon()
         table.sort(buffBucket, sortByScoreDesc)
 
         local function tryEmergencyHeal()
-            if hpRatio >= Config.CombatHealThreshold then
+            local selfLow = hpRatio < Config.CombatHealThreshold
+            local allyLow = lowestAllyHpRatio < Config.CombatHealThreshold
+            if not selfLow and not allyLow then
                 return nil
             end
             for _, sk in ipairs(healBucket) do
-                setStatus("Combat: Heal -> " .. sk.Name)
-                local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
-                if res then return res end
+                if selfLow or sk.CanHealAllies then
+                    setStatus((allyLow and not selfLow and "Combat: Heal Ally -> " or "Combat: Heal -> ") .. sk.Name)
+                    local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                    if res then return res end
+                end
             end
-            if isMyTurn and not isSubUnit and Config.AutoUsePotions then
+            if selfLow and isMyTurn and not isSubUnit and Config.AutoUsePotions then
                 local potItem, potName = findCombatPotion()
                 if potItem then
                     setStatus("Combat: Potion -> " .. tostring(potName))
@@ -5627,10 +5860,12 @@ local function runDungeon()
                     end
                 end
             end
-            for _, sk in ipairs(shieldBucket) do
-                setStatus("Combat: Shield/Counter -> " .. sk.Name)
-                local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
-                if res then return res end
+            if selfLow then
+                for _, sk in ipairs(shieldBucket) do
+                    setStatus("Combat: Shield/Counter -> " .. sk.Name)
+                    local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                    if res then return res end
+                end
             end
             return nil
         end
@@ -5668,8 +5903,11 @@ local function runDungeon()
                     local validContext = true
                     if desc.Info.FallenTarget and #fallenAllies == 0 then
                         validContext = false
-                    elseif (desc.Heal > 0 and not (desc.TotalDmg > 0)) and hpRatio > 0.92 then
-                        validContext = false
+                    elseif (desc.Heal > 0 and not (desc.TotalDmg > 0) and not desc.Info.Blessings) then
+                        local relevantHpRatio = desc.CanHealAllies and lowestPartyHpRatio or hpRatio
+                        if relevantHpRatio > 0.92 then
+                            validContext = false
+                        end
                     end
 
                     if validContext then
