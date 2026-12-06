@@ -83,6 +83,7 @@ local DEFAULT_CONFIG = {
     CombatHealThreshold = 0.45,     -- 0.10 .. 0.90
     AutoSummonBoss = true,
     AutoMinigame = true,
+    AutoBossDodge = true,           -- Boss RunPhase: DON'T MOVE freeze, Jump cues, floor hazard/poison dodge
     UseOvercharge = true,
     UseGearSkills = true,
     UseSpecialSkills = true,        -- Picks/SummonPicker, KnifeVolley, BlessVolley
@@ -1642,6 +1643,14 @@ local function createUI()
         }, "AutoMinigame")
 
         CombatQteSec:Toggle({
+            Name = "Auto Boss Dodge",
+            Default = Config.AutoBossDodge,
+            Callback = function(state)
+                Config.AutoBossDodge = state
+            end,
+        }, "AutoBossDodge")
+
+        CombatQteSec:Toggle({
             Name = "Auto Struggle QTE",
             Default = Config.AutoStruggleQTE,
             Callback = function(state)
@@ -2970,7 +2979,9 @@ local function runDungeon()
         local levelMet = (chatLevel == nil and hasSummonsFlag) or (masteryLevel >= spec.RequiredClassLevel)
         local dreadMet = (curDread >= spec.RequiredDread) or hasSummonsFlag
 
-        -- Cross-class `Req.Also` check (UNVERIFIED attribute key on LocalPlayer: only enforces if replicated, never blocks when nil)
+        -- Cross-class `Req.Also` check (Verified via live LocalPlayer:GetAttributes(): server only replicates current
+        -- `ChatClass`/`ChatLevel` + `BestiaryDread`/`BestiaryKills` on LocalPlayer, NOT other classes' levels; so
+        -- enforce only if replicated and never block when nil, letting server validate cross-class mastery).
         local alsoMet = true
         local alsoUnverified = false
         if type(spec.AlsoClassReqs) == "table" then
@@ -3317,12 +3328,307 @@ local function runDungeon()
         return false
     end
 
+    -- ========================================================================
+    -- BOSS RUN-PHASE HAZARD ENGINE (DON'T MOVE FREEZE, JUMP CUES & FLOOR DODGE)
+    -- Reads verified Grimwilds banners (`EventBanner`, `WaveBanner`, `TurnHerald`,
+    -- `EncounterNote` under PlayerGui) + guarded unverified attributes/hazard zones.
+    -- Strictly no character tweening, no noclip, no anchoring, and no CoreGui reads!
+    -- ========================================================================
+    local lastBossJumpAt = 0
+    local BOSS_FREEZE_PATTERNS = {
+        "don't move", "dont move", "do not move", "stand still", "hold still",
+        "stay still", "freeze", "don't blink", "dont blink", "stop moving",
+    }
+    local BOSS_HAZARD_PART_KEYWORDS = {
+        "tell", "poison", "acid", "venom", "hazard", "danger", "aoe", "telegraph",
+        "sweep", "tail", "slam", "puddle", "pool", "mire", "toxic",
+        "warning", "strikezone", "killzone", "gaze", "hazardring", "poisonring",
+    }
+
+    local function classifyBossCueText(rawText)
+        if type(rawText) ~= "string" or rawText == "" then
+            return nil
+        end
+        local clean = rawText:gsub("<[^>]+>", " "):gsub("[^%w%s']", " "):lower():gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if clean == "" or #clean > 140 then
+            return nil
+        end
+        for _, pat in ipairs(BOSS_FREEZE_PATTERNS) do
+            if clean:find(pat, 1, true) then
+                return "FREEZE"
+            end
+        end
+        if clean == "jump" or clean == "jump space" or clean:find("%f[%a]jump%f[%A]") or clean:find("jump over", 1, true) then
+            return "JUMP"
+        end
+        if clean:find("pull the stone", 1, true) or clean:find("pull the chain", 1, true) then
+            return "PULL_STONE"
+        end
+        return nil
+    end
+
+    local function detectBossRunPhaseCue()
+        if not Config.AutoBossDodge then
+            return nil, nil
+        end
+        local okRP, inRP = pcall(UI.InRunPhase, UI)
+        local hasLiveBossArena = (workspace:FindFirstChild("CrownFX") ~= nil)
+            or (workspace:FindFirstChild("LightFX") ~= nil)
+            or (workspace:FindFirstChild("RootCrownArena") ~= nil)
+        local bossActive = (okRP and inRP == true)
+            or hasLiveBossArena
+            or (GameFolder and GameFolder:GetAttribute("BossFight") == true)
+        if not bossActive then
+            return nil, nil
+        end
+
+        -- 1. Guarded GameFolder / Character attributes (UNVERIFIED live attribute names — safe nil fallbacks)
+        local c = LocalPlayer.Character
+        local freezeAttrNames = { "DontMove", "FreezePhase", "StandStill", "GazeFreeze", "PetrifyFreeze", "StoneGaze", "BossFreeze" }
+        local jumpAttrNames = { "JumpCue", "TailSweepJump", "BossJump", "SweepJump" }
+        for _, attr in ipairs(freezeAttrNames) do
+            local gv = GameFolder and GameFolder:GetAttribute(attr)
+            local cv = c and c:GetAttribute(attr)
+            if gv == true or cv == true then
+                return "FREEZE", "Attr:" .. attr
+            end
+        end
+        for _, attr in ipairs(jumpAttrNames) do
+            local gv = GameFolder and GameFolder:GetAttribute(attr)
+            local cv = c and c:GetAttribute(attr)
+            if gv == true or cv == true then
+                return "JUMP", "Attr:" .. attr
+            end
+        end
+
+        -- 2. Verified Grimwilds Banner & Boss HUD Containers (`EventBanner`, `WaveBanner`, `TurnHerald`, `EncounterNote`, `CrownFX` GazeCue/Prompt, `LightFX` LastLightHud)
+        local jumpFoundSrc = nil
+        local function isGuiDescendantVisible(desc, stopAt)
+            local cur = desc
+            while cur and cur ~= stopAt do
+                if cur:IsA("GuiObject") and not cur.Visible then
+                    return false
+                end
+                cur = cur.Parent
+            end
+            return true
+        end
+        local function scanGuiContainer(container, tag)
+            if not (container and container.Parent) then
+                return nil
+            end
+            if container:IsA("GuiObject") and not container.Visible then
+                return nil
+            end
+            if container:IsA("ScreenGui") and not container.Enabled then
+                return nil
+            end
+            for _, desc in ipairs(container:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Visible and desc.Text ~= "" and desc.TextTransparency < 0.92 and isGuiDescendantVisible(desc, container) then
+                    local mode = classifyBossCueText(desc.Text)
+                    if mode == "FREEZE" then
+                        return "FREEZE"
+                    elseif mode == "JUMP" and not jumpFoundSrc then
+                        jumpFoundSrc = tag
+                    end
+                end
+            end
+            return nil
+        end
+
+        local gameUi = UI and UI.MainUI and UI.MainUI:FindFirstChild("UI") and UI.MainUI.UI:FindFirstChild("Game")
+        if gameUi then
+            for _, bannerName in ipairs({ "EventBanner", "WaveBanner", "TurnHerald", "EncounterNote" }) do
+                local b = gameUi:FindFirstChild(bannerName)
+                if b and scanGuiContainer(b, bannerName) == "FREEZE" then
+                    return "FREEZE", bannerName
+                end
+            end
+        end
+
+        -- 3. During active RunPhase or live CrownFX/LightFX boss arena, inspect visible PlayerGui ScreenGuis (NEVER CoreGui/gethui!)
+        if (okRP and inRP == true) or hasLiveBossArena then
+            local pGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if pGui then
+                for _, sg in ipairs(pGui:GetChildren()) do
+                    if sg:IsA("ScreenGui") and sg.Enabled and sg ~= UI.MainUI then
+                        if scanGuiContainer(sg, sg.Name) == "FREEZE" then
+                            return "FREEZE", sg.Name
+                        end
+                    end
+                end
+            end
+        end
+
+        if jumpFoundSrc then
+            return "JUMP", jumpFoundSrc
+        end
+        return nil, nil
+    end
+
+    local function enforceBossFreezeHold(char)
+        if type(ActiveMoveCleanup) == "function" then
+            pcall(ActiveMoveCleanup)
+        end
+        setSprinting(false)
+        local c = char or LocalPlayer.Character
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if hum and hrp then
+            pcall(function()
+                hum:MoveTo(hrp.Position)
+                hum:Move(Vector3.zero, false)
+            end)
+        end
+    end
+
+    local function triggerSafeBossJump(char)
+        local now = os.clock()
+        -- Short 0.45s cooldown handles Undercoil's rapid back-to-back tail sweeps without spamming!
+        if (now - lastBossJumpAt) < 0.45 then
+            return false
+        end
+        local c = char or LocalPlayer.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if not (hum and hum.Health > 0) then
+            return false
+        end
+        local state = hum:GetState()
+        if state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping then
+            return false
+        end
+        lastBossJumpAt = now
+        pcall(function()
+            hum.Jump = true
+        end)
+        return true
+    end
+
+    local function collectActiveHazardZones(hrp)
+        local zones = {}
+        if not (Config.AutoBossDodge and hrp and hrp.Parent) then
+            return zones
+        end
+        local hrpPos = hrp.Position
+
+        local function considerPart(part)
+            if not (part:IsA("BasePart") and part.Parent and part.Transparency < 0.92) then
+                return
+            end
+            if part.Name == "InteractionPart" or part.Name == "HumanoidRootPart" or part.Name == "ChannelRing" then
+                return
+            end
+            local radius = math.max(part.Size.X, part.Size.Z) * 0.5
+            -- Target localized floor hazards (poison puddles, impact rings, bite cones: 2.2..16 studs).
+            -- Exclude giant full-arena tail-sweep wedges (> 16 studs), which are dodged via Jump rather than walking off the platform!
+            if radius < 2.2 or radius > 16 then
+                return
+            end
+            if math.abs(part.Position.Y - hrpPos.Y) > 8 then
+                return
+            end
+
+            local lowName = part.Name:lower()
+            local matched = false
+            for _, kw in ipairs(BOSS_HAZARD_PART_KEYWORDS) do
+                if lowName:find(kw, 1, true) then
+                    matched = true
+                    break
+                end
+            end
+            if not matched and not part.CanCollide and part.Size.Y <= 4.5 and (part.Material == Enum.Material.Neon or part.Material == Enum.Material.SmoothPlastic) then
+                -- Bright lime-green/yellow-green poison globules, puddles, impact rings, and conical bite telegraphs
+                local col = part.Color
+                local isPoisonGreen = (col.G > 0.55 and col.G > (col.B * 1.25))
+                local isDangerRed = (col.R > 0.65 and col.G < 0.40)
+                if isPoisonGreen or isDangerRed then
+                    matched = true
+                end
+            end
+            if matched then
+                table.insert(zones, {
+                    Part = part,
+                    Pos = part.Position,
+                    Radius = radius + 1.5,
+                })
+            end
+        end
+
+        for _, folderName in ipairs({ "CrownFX", "LightFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }) do
+            local f = workspace:FindFirstChild(folderName)
+            if f then
+                local scanned = 0
+                for _, desc in ipairs(f:GetDescendants()) do
+                    scanned = scanned + 1
+                    if scanned > 1200 then break end
+                    if desc:IsA("BasePart") then
+                        considerPart(desc)
+                    end
+                end
+            end
+        end
+        return zones
+    end
+
+    local function isPosInsideHazard(pos, hazards)
+        if not (typeof(pos) == "Vector3" and type(hazards) == "table" and #hazards > 0) then
+            return false
+        end
+        for _, hz in ipairs(hazards) do
+            local dx = pos.X - hz.Pos.X
+            local dz = pos.Z - hz.Pos.Z
+            if (dx * dx + dz * dz) <= (hz.Radius * hz.Radius) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function findNearestSafePosition(char, hrpPos, hazards)
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.FilterDescendantsInstances = char and { char } or {}
+
+        for _, dist in ipairs({ 8, 13, 18 }) do
+            local bestPos = nil
+            local bestClearance = -1
+            for deg = 0, 330, 30 do
+                local rad = math.rad(deg)
+                local dirX, dirZ = math.cos(rad), math.sin(rad)
+                local candXZ = Vector3.new(hrpPos.X + dirX * dist, hrpPos.Y, hrpPos.Z + dirZ * dist)
+                if not isPosInsideHazard(candXZ, hazards) then
+                    local floorHit = workspace:Raycast(Vector3.new(candXZ.X, hrpPos.Y + 6, candXZ.Z), Vector3.new(0, -18, 0), rayParams)
+                    -- Edge-safety check: verify solid floor also exists 2.5 studs further out so we never step off the Crown arena into void!
+                    local marginHit = floorHit and workspace:Raycast(Vector3.new(candXZ.X + dirX * 2.5, hrpPos.Y + 6, candXZ.Z + dirZ * 2.5), Vector3.new(0, -18, 0), rayParams)
+                    if floorHit and floorHit.Instance and floorHit.Instance.CanCollide and marginHit and marginHit.Instance and marginHit.Instance.CanCollide then
+                        local minClear = math.huge
+                        for _, hz in ipairs(hazards) do
+                            local d = Vector3.new(candXZ.X - hz.Pos.X, 0, candXZ.Z - hz.Pos.Z).Magnitude - hz.Radius
+                            if d < minClear then minClear = d end
+                        end
+                        if minClear > bestClearance then
+                            bestClearance = minClear
+                            bestPos = Vector3.new(candXZ.X, floorHit.Position.Y + 0.5, candXZ.Z)
+                        end
+                    end
+                end
+            end
+            if bestPos then
+                return bestPos
+            end
+        end
+        return nil
+    end
+
     local function isAnyBlockingMinigameActive(char)
         local c = char or LocalPlayer.Character
         if c and (c:GetAttribute("Carried") == true or c:GetAttribute("StruggleProgress") ~= nil) then
             return true
         end
         if isForesightStateActive() then
+            return true
+        end
+        if detectBossRunPhaseCue() == "FREEZE" then
             return true
         end
         return isAnyGatherMinigameOpen()
@@ -4172,6 +4478,18 @@ local function runDungeon()
     -- 3. HIGH-PRIORITY INTERRUPTS (RUN BEFORE STATE MACHINE EVERY TICK)
     -- ========================================================================
     local function handleInterrupts()
+        -- 0. Boss RunPhase "DON'T MOVE" Freeze & "Jump" Cue (Highest Priority — Zero Anchor/Noclip!)
+        local bossCue, bossCueSrc = detectBossRunPhaseCue()
+        if bossCue == "FREEZE" then
+            enforceBossFreezeHold(LocalPlayer.Character)
+            setStatus("Boss Freeze (DON'T MOVE): Holding Still")
+            return true, 0.04
+        elseif bossCue == "JUMP" then
+            if triggerSafeBossJump(LocalPlayer.Character) then
+                setStatus("Boss Cue (" .. tostring(bossCueSrc or "Banner") .. "): Jumping!")
+            end
+        end
+
         -- 1. WardenStruggle & CovenStruggle QTE (Real-Time Server-Synced Exact Center — Guaranteed "Great")
         -- Reset firedStruggleIds as soon as carry/struggle ends so repeated carries reusing StruggleId=1,2... never stall!
         local char = LocalPlayer.Character
@@ -4607,15 +4925,16 @@ local function runDungeon()
     --    Includes AimRings Multi-Part Boss Weakpoints, Silvereye RiddlePlate
     --    Solver, Gloomhang "Spotted" Eye Guard, OathSeal Rite & QuiverUI!
     -- ========================================================================
-    -- NOTE (UNVERIFIED `AimRing<Part> == 0` SEMANTICS): `0` renders 0/12 pips in AimRings UI and may represent
-    -- either an uncharged part or a broken/disabled weakpoint depending on encounter. Keep active weakpoints
-    -- (`AimSnap == true` or `AimRing > 0`) first, `Body` (`false`) second, and `AimRing == 0` / nil parts as fallback!
+    -- Verified via `UIHandler.AimRings` & `UIHandler.BossBar`: `AimRing<Part>` is a 0..1 charge fraction (12 pips)
+    -- and `Glowing` names the currently glowing weakpoint part (e.g. `"Throat"`). Prioritize glowing / `AimSnap` /
+    -- `AimRing > 0` weakpoints first, `Body` (`false`) second, and `AimRing == 0` / nil parts as fallback.
     local function getEnemyCandidateParts(enemyModel)
         if not enemyModel then
             return { false }
         end
         local aimPartsStr = enemyModel:GetAttribute("AimParts")
         local noBody = (enemyModel:GetAttribute("AimNoBody") == true)
+        local glowingPart = enemyModel:GetAttribute("Glowing")
         if type(aimPartsStr) ~= "string" or aimPartsStr == "" then
             return { false }
         end
@@ -4627,7 +4946,8 @@ local function runDungeon()
             if partName ~= "" then
                 local ringVal = enemyModel:GetAttribute("AimRing" .. partName)
                 local snapVal = enemyModel:GetAttribute("AimSnap" .. partName)
-                if (type(ringVal) == "number" and ringVal > 0) or snapVal == true then
+                local isGlowing = (type(glowingPart) == "string" and glowingPart == partName)
+                if isGlowing or (type(ringVal) == "number" and ringVal > 0) or snapVal == true then
                     table.insert(activeWeakpoints, partName)
                 else
                     table.insert(normalParts, partName)
@@ -4724,23 +5044,34 @@ local function runDungeon()
         return nil, true
     end
 
-    -- NOTE (UNVERIFIED SERVER INTENT ATTRIBUTE): The exact enemy attribute name carrying Gloomhang / Thornseer's
-    -- "The Eye Opens" (`GloomhangEye`) telegraph must be verified live; attribute lookup is pcall-guarded safely.
+    -- Verified via `UIHandler.BossBar.tellText()` (`enemy:GetAttribute("Tag")`) and `FXHandler.GloomFX`
+    -- (`char:GetAttribute("GloomSeen")`), with safe fallback scan across other string intent attributes.
     local function isGloomhangEyeOpening()
         if not Config.AutoMinigame then
             return false
+        end
+        local myChar = LocalPlayer.Character
+        if myChar and myChar:GetAttribute("GloomSeen") then
+            return true
         end
         local folder = workspace:FindFirstChild("Enemies")
         if not folder then return false end
         for _, enemy in ipairs(folder:GetChildren()) do
             if (enemy:GetAttribute("Health") or 0) > 0 and not enemy:GetAttribute("Dead") then
+                local tagVal = enemy:GetAttribute("Tag")
+                if type(tagVal) == "string" and tagVal ~= "" then
+                    local lowTag = tagVal:lower()
+                    if lowTag:find("eye", 1, true) or lowTag:find("gaze", 1, true) or lowTag:find("gloomhang", 1, true) then
+                        return true
+                    end
+                end
                 local okAttrs, attrs = pcall(enemy.GetAttributes, enemy)
                 if okAttrs and type(attrs) == "table" then
                     for attrName, attrVal in pairs(attrs) do
                         if type(attrName) == "string" and type(attrVal) == "string" then
                             local lowK = attrName:lower()
                             local lowV = attrVal:lower()
-                            if (lowK:find("intent", 1, true) or lowK:find("action", 1, true) or lowK:find("move", 1, true)
+                            if (lowK == "tag" or lowK:find("intent", 1, true) or lowK:find("action", 1, true) or lowK:find("move", 1, true)
                                 or lowK:find("cast", 1, true) or lowK:find("skill", 1, true) or lowK:find("next", 1, true))
                                 and (lowV:find("gloomhangeye", 1, true) or lowV:find("the eye opens", 1, true) or lowV:find("eyeopens", 1, true))
                             then
@@ -7033,6 +7364,7 @@ local function runDungeon()
         "cairn", "seal", "horn", "rite", "crown", "waystation", "switch",
         "winch", "gong", "pedestal", "reliquary", "pit", "nave", "spire", "throne",
         "knock", "roadhouse", "well", "ember", "brazier", "cauldron", "open", "enter",
+        "stone", "ward", "pillar", "socket", "obelisk", "totem", "crystal", "pull", "chain",
     }
 
     local lastWrestleTapAt = 0
@@ -7388,6 +7720,32 @@ local function runDungeon()
             })
         end
 
+        -- Verified live Undercoil "The Crown" arena (`workspace.RootCrownArena` -> `Ring1..4` -> `Post1..4` -> `ProximityPrompt`)
+        local crownArena = workspace:FindFirstChild("RootCrownArena")
+        if crownArena then
+            for i = 1, 4 do
+                local ringName = "Ring" .. tostring(i)
+                local ring = crownArena:FindFirstChild(ringName)
+                local post = ring and ring:FindFirstChild("Post" .. tostring(i))
+                local prompt = post and post:FindFirstChildOfClass("ProximityPrompt")
+                if prompt and prompt.Enabled and not seen[prompt] and canAttemptBossTrigger(prompt) then
+                    local part = post:IsA("BasePart") and post or post:FindFirstChildWhichIsA("BasePart", true)
+                    if part then
+                        seen[prompt] = true
+                        table.insert(candidates, {
+                            Key = prompt,
+                            Model = ring,
+                            Prompt = prompt,
+                            Part = part,
+                            Label = "PULL THE STONE (" .. ringName .. ")",
+                            Priority = 0,
+                            Dist = hrp and computeDistanceToTarget(hrp.Position, part.Position) or 999,
+                        })
+                    end
+                end
+            end
+        end
+
         local intFolder = workspace:FindFirstChild("Interactables")
         if intFolder then
             for _, m in ipairs(intFolder:GetChildren()) do
@@ -7465,15 +7823,53 @@ local function runDungeon()
         local char = LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
-        -- Free-Roam Combat Run/Lever Phase (UI:InRunPhase()) -> Unified moveAndInteract
+        -- Free-Roam Combat Run/Lever/Boss Hazard Phase (UI:InRunPhase())
+        -- Priority: 1. DON'T MOVE Freeze -> 2. Jump Cue -> 3. Evade Active Floor Hazards -> 4. Timed Stone/Lever Objectives
         if inRunPhaseOnly then
+            local cueMode, cueSrc = detectBossRunPhaseCue()
+            if cueMode == "FREEZE" then
+                enforceBossFreezeHold(char)
+                setStatus("Boss RunPhase: DON'T MOVE!")
+                return 0.04
+            elseif cueMode == "JUMP" then
+                if triggerSafeBossJump(char) then
+                    setStatus("Boss RunPhase: Jumping (" .. tostring(cueSrc or "Cue") .. ")!")
+                end
+            end
+
+            local hazards = (Config.AutoBossDodge and hrp) and collectActiveHazardZones(hrp) or {}
+            if #hazards > 0 and hrp and isPosInsideHazard(hrp.Position, hazards) then
+                local safePos = findNearestSafePosition(char, hrp.Position, hazards)
+                if safePos and Config.ClickToMoveFallback then
+                    setStatus("Boss Dodge: Stepping out of hazard...")
+                    clickToMoveToTarget(safePos, 3.0, 4.5, nil, { Game = true })
+                    return 0.08
+                end
+            end
+
             if Config.AutoSummonBoss or Config.AutoGather then
-                if tryTriggerBossOrObjective(true, { Game = true }) then
-                    return getPromptCooldown()
+                local objEntry = findBossOrObjectiveTarget(true)
+                if objEntry then
+                    local objInHazard = objEntry.Part and isPosInsideHazard(objEntry.Part.Position, hazards)
+                    if not objInHazard then
+                        if moveAndInteract(objEntry.Model, objEntry.Prompt, {
+                            Label = objEntry.Label,
+                            AttemptKey = objEntry.Key,
+                            IsBoss = false,
+                            CooldownOnly = true,
+                            Timeout = 18,
+                            AllowedStates = { Game = true },
+                        }) then
+                            return getPromptCooldown()
+                        end
+                    else
+                        setStatus("Boss RunPhase: Waiting for hazard on " .. tostring(objEntry.Label))
+                        return 0.12
+                    end
                 end
             end
             setStatus("Combat: Run Phase active")
-            return 0.20
+            return 0.10
         end
 
         if not Config.AutoGather and not Config.AutoSummonBoss then
