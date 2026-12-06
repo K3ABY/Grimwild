@@ -3341,7 +3341,7 @@ local function runDungeon()
         "stay still", "freeze", "don't blink", "dont blink", "stop moving",
     }
     local BOSS_HAZARD_PART_KEYWORDS = {
-        "tell", "vaelfx", "poison", "acid", "venom", "hazard", "danger", "aoe", "telegraph",
+        "tell", "vaelfx", "strikering", "poison", "acid", "venom", "hazard", "danger", "aoe", "telegraph",
         "sweep", "tail", "slam", "puddle", "pool", "mire", "toxic",
         "warning", "strikezone", "killzone", "gaze", "hazardring", "poisonring",
     }
@@ -3556,7 +3556,7 @@ local function runDungeon()
             end
         end
 
-        for _, folderName in ipairs({ "CrownFX", "LightFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }) do
+        for _, folderName in ipairs({ "CrownFX", "LightFX", "StormbreakFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }) do
             local f = workspace:FindFirstChild(folderName)
             if f then
                 local scanned = 0
@@ -3928,9 +3928,10 @@ local function runDungeon()
             walkGoal = computeWalkableStandPos(char, hrp.Position, targetPos, effectiveStop, watchInst)
 
             local waypoints = nil
+            local allowClimb = (GameFolder and GameFolder:GetAttribute("GatherKind") == "Stormbreak")
             for _, agentCfg in ipairs({
-                { AgentRadius = 3.0, AgentHeight = 5.5, AgentCanJump = true },
-                { AgentRadius = 1.75, AgentHeight = 5.0, AgentCanJump = true }, -- Narrow cave bridge/doorway fallback
+                { AgentRadius = 3.0, AgentHeight = 5.5, AgentCanJump = true, AgentCanClimb = allowClimb },
+                { AgentRadius = 1.75, AgentHeight = 5.0, AgentCanJump = true, AgentCanClimb = allowClimb }, -- Narrow cave bridge/doorway fallback
             }) do
                 local okPath, pathObj = pcall(function()
                     return PathfindingService:CreatePath(agentCfg)
@@ -7686,6 +7687,102 @@ local function runDungeon()
                     local goalPos = Vector3.new(math.clamp(hrp.Position.X, -8, 8), hrp.Position.Y, gateZ - 2.0)
                     clickToMoveToTarget(goalPos, 5.0, 12, nil, { Gather = true })
                     return true, 0.20
+                end
+            end
+
+            -- G. PaleHedge (Rogue -> Mistwalker Maze): Follow verified `workspace.Map.PaleHedge.Markers.Trail`
+            -- ordered nearest-neighbor (XZ) from `Markers.TurnBack` via Click-to-Move to Gate (`"Speak to the Master"`).
+            if gatherKind == "PaleHedge" and GameFolder:GetAttribute("GatherActive") ~= false and (Config.AutoClassUpgrade or Config.AutoSummonBoss) and hrp then
+                local gateModel = nil
+                if intFolder then
+                    for _, m in ipairs(intFolder:GetChildren()) do
+                        if m.Name == "CaveMouth" and m:GetAttribute("Exit") == "Gate" then
+                            gateModel = m
+                            break
+                        end
+                    end
+                end
+                local gatePart = gateModel and (gateModel:FindFirstChild("InteractionPart") or gateModel:FindFirstChildWhichIsA("BasePart", true))
+                if gateModel and gatePart and computeDistanceToTarget(hrp.Position, gatePart.Position) <= 26 and canAttemptBossTrigger(gateModel) then
+                    moveAndInteract(gateModel, nil, {
+                        Label = "Speak to the Master",
+                        IsBoss = true,
+                        CooldownOnly = true,
+                        Timeout = 18,
+                        AllowedStates = { Gather = true },
+                    })
+                    return true, getPromptCooldown()
+                end
+
+                local mapPale = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("PaleHedge")
+                local markers = mapPale and mapPale:FindFirstChild("Markers")
+                local trailFolder = markers and markers:FindFirstChild("Trail")
+                if trailFolder and Config.ClickToMoveFallback then
+                    local rawParts = {}
+                    for _, child in ipairs(trailFolder:GetChildren()) do
+                        if child:IsA("BasePart") then
+                            table.insert(rawParts, child)
+                        end
+                    end
+                    if #rawParts > 0 then
+                        local turnBack = markers:FindFirstChild("TurnBack")
+                        local startPos = (turnBack and turnBack:IsA("BasePart")) and turnBack.Position or rawParts[1].Position
+                        local firstPart, bestStartDist = rawParts[1], math.huge
+                        for _, p in ipairs(rawParts) do
+                            local d = Vector2.new(p.Position.X - startPos.X, p.Position.Z - startPos.Z).Magnitude
+                            if d < bestStartDist then
+                                bestStartDist = d
+                                firstPart = p
+                            end
+                        end
+                        local ordered = { firstPart }
+                        local used = { [firstPart] = true }
+                        while #ordered < #rawParts do
+                            local prev = ordered[#ordered]
+                            local nextBest, bestD = nil, math.huge
+                            for _, p in ipairs(rawParts) do
+                                if not used[p] then
+                                    local d = Vector2.new(p.Position.X - prev.Position.X, p.Position.Z - prev.Position.Z).Magnitude
+                                    if d < bestD then
+                                        bestD = d
+                                        nextBest = p
+                                    end
+                                end
+                            end
+                            if not nextBest then break end
+                            used[nextBest] = true
+                            table.insert(ordered, nextBest)
+                        end
+
+                        local nearestIdx, nearestDist = 1, math.huge
+                        for idx, p in ipairs(ordered) do
+                            local d = Vector2.new(p.Position.X - hrp.Position.X, p.Position.Z - hrp.Position.Z).Magnitude
+                            if d < nearestDist then
+                                nearestDist = d
+                                nearestIdx = idx
+                            end
+                        end
+                        local targetIdx = (nearestDist <= 7.5 and nearestIdx < #ordered) and (nearestIdx + 1) or nearestIdx
+                        local wpPart = ordered[targetIdx]
+                        if wpPart then
+                            setStatus(string.format("PaleHedge Maze: Trail %d/%d", targetIdx, #ordered))
+                            clickToMoveToTarget(wpPart.Position, 5.5, 10, nil, { Gather = true })
+                            return true, 0.15
+                        end
+                    end
+                end
+            end
+
+            -- H. Stormbreak (Ranger -> Stormslinger Spire): Evade `workspace.StormbreakFX` lightning telegraphs safely
+            if gatherKind == "Stormbreak" and GameFolder:GetAttribute("GatherActive") ~= false and Config.AutoBossDodge and hrp then
+                local stormHazards = collectActiveHazardZones(hrp)
+                if #stormHazards > 0 and isPosInsideHazard(hrp.Position, stormHazards) then
+                    local safePos = findNearestSafePosition(char, hrp.Position, stormHazards)
+                    if safePos and Config.ClickToMoveFallback then
+                        setStatus("Stormbreak: Dodging lightning strike!")
+                        clickToMoveToTarget(safePos, 3.0, 4.0, nil, { Gather = true })
+                        return true, 0.08
+                    end
                 end
             end
         end
