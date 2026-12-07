@@ -2793,6 +2793,7 @@ local function runDungeon()
     local lastVoteAt = 0
     local turnStartTime = nil
     local lastPartyBuffAt = {}
+    local lastSiegeFireAt = 0
     local cachedPaleHedgeTrailFolder = nil
     local cachedPaleHedgeTrailOrder = nil
     local lastOwnedSignature = ""
@@ -3712,7 +3713,7 @@ local function runDungeon()
 
     local function isAnyBlockingMinigameActive(char)
         local c = char or LocalPlayer.Character
-        if c and (c:GetAttribute("Carried") == true or c:GetAttribute("StruggleProgress") ~= nil) then
+        if c and (c:GetAttribute("Carried") == true or c:GetAttribute("StruggleProgress") ~= nil or c:GetAttribute("SiegeSeat") ~= nil) then
             return true
         end
         if isForesightStateActive() then
@@ -7779,6 +7780,54 @@ local function runDungeon()
                     clickToMoveToTarget(goalPos, 5.0, 12, nil, { Gather = true })
                     return true, 0.20
                 end
+            end
+
+            -- F2. GoblinSiege Cannon Defense (`EncounterFX.FortSiege`, `SiegeSeat ~= nil`, `FireCannon`)
+            -- Verified via live MCP: runners (`Dart Gob`/`Grub Gob`/`Tall Gob`) spawn in `IgnoreFolder`;
+            -- cannon fires in `Map.GoblinFortCharge.WorldPivot` object-space `(Aim.X, Aim.Z)` via `PlayerRequest:FireServer("FireCannon", x, z)`.
+            if (gatherKind == "GoblinSiege" or (char and char:GetAttribute("SiegeSeat") ~= nil)) and GameFolder:GetAttribute("GatherActive") ~= false then
+                if Config.AutoMinigame and PlayerRequest then
+                    local mapFolder = workspace:FindFirstChild("Map")
+                    local fortMap = mapFolder and (mapFolder:FindFirstChild("GoblinFortCharge") or mapFolder:FindFirstChildWhichIsA("Model"))
+                    local frame = fortMap and fortMap.WorldPivot
+                    local igFolder = workspace:FindFirstChild("IgnoreFolder")
+                    if frame and igFolder then
+                        local bestAimX, bestAimZ, bestProgressZ = nil, nil, -1e9
+                        local runnerNames = { ["Dart Gob"] = true, ["Grub Gob"] = true, ["Tall Gob"] = true }
+                        for _, child in ipairs(igFolder:GetChildren()) do
+                            if child:IsA("Model") and runnerNames[child.Name] then
+                                local rRoot = child:FindFirstChild("HumanoidRootPart") or child.PrimaryPart
+                                if rRoot and rRoot:IsA("BasePart") then
+                                    -- Lead moving goblin along its forward running vector (~0.45s flight * ~14.5 studs/s)
+                                    local leadPos = rRoot.Position + (rRoot.CFrame.LookVector * 6.5)
+                                    local loc = frame:PointToObjectSpace(leadPos)
+                                    if loc.X >= -58 and loc.X <= 58 and loc.Z >= -310 and loc.Z <= -56 then
+                                        -- Prioritize runner closest to the fort wall (largest Z toward -64)
+                                        if loc.Z > bestProgressZ then
+                                            bestProgressZ = loc.Z
+                                            bestAimX = math.clamp(loc.X, -52, 52)
+                                            bestAimZ = math.clamp(loc.Z, -300, -64)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        local now = os.clock()
+                        if bestAimX and bestAimZ and (now - lastSiegeFireAt) >= 0.94 then
+                            lastSiegeFireAt = now
+                            setStatus(string.format("GoblinSiege: Firing Cannon (%.0f, %.0f)", bestAimX, bestAimZ))
+                            pcall(function()
+                                PlayerRequest:FireServer("FireCannon", bestAimX, bestAimZ)
+                            end)
+                        else
+                            setStatus("GoblinSiege: Tracking Goblins...")
+                        end
+                    else
+                        setStatus("GoblinSiege: Waiting for Siege Arena...")
+                    end
+                end
+                return true, 0.08
             end
 
             -- G. PaleHedge (Rogue -> Mistwalker Maze): Follow verified `workspace.Map.PaleHedge.Markers.Trail`
