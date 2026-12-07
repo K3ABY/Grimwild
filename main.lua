@@ -3526,12 +3526,42 @@ local function runDungeon()
         end
         local hrpPos = hrp.Position
 
-        local function considerPart(part, isFxFolder)
+        -- Verified from `UnderFX.LightFX`: golden `Well1..N` rings in `workspace.RootCrownArena.LastLight`
+        -- (`Done ~= true` and `Snuffed ~= true`, RGB(255,214,120)) are SAFE objective wells to stand IN, not hazards!
+        local activeLightWells = {}
+        local lightArena = workspace:FindFirstChild("RootCrownArena")
+        local lastLightModel = lightArena and lightArena:FindFirstChild("LastLight")
+        if lastLightModel then
+            for _, child in ipairs(lastLightModel:GetChildren()) do
+                if child:IsA("BasePart") and child.Name:match("^Well%d+$")
+                    and child:GetAttribute("Done") ~= true
+                    and child:GetAttribute("Snuffed") ~= true
+                then
+                    table.insert(activeLightWells, child)
+                end
+            end
+        end
+
+        local function considerPart(part, isFxFolder, isLightFx)
             if not (part:IsA("BasePart") and part.Parent and part.Transparency < 0.94) then
                 return
             end
             if part.Name == "InteractionPart" or part.Name == "HumanoidRootPart" or part.Name == "ChannelRing" then
                 return
+            end
+            if isLightFx then
+                -- Never treat golden Well rings or parts attached to active golden Wells as hazards!
+                local col = part.Color
+                if col.R > 0.85 and col.G > 0.70 then
+                    return
+                end
+                for _, well in ipairs(activeLightWells) do
+                    local dx = part.Position.X - well.Position.X
+                    local dz = part.Position.Z - well.Position.Z
+                    if (dx * dx + dz * dz) <= 36 then
+                        return
+                    end
+                end
             end
             local isCyl = part:IsA("Part") and (part.Shape == Enum.PartType.Cylinder or part.Shape == Enum.PartType.Ball)
             local radius = (part:IsA("Part") and part.Shape == Enum.PartType.Cylinder)
@@ -3597,12 +3627,13 @@ local function runDungeon()
             local f = workspace:FindFirstChild(folderName)
             if f then
                 local isFxFolder = (folderName == "CrownFX" or folderName == "LightFX" or folderName == "StormbreakFX")
+                local isLightFx = (folderName == "LightFX")
                 local scanned = 0
                 for _, desc in ipairs(f:GetDescendants()) do
                     scanned = scanned + 1
                     if scanned > 1200 then break end
                     if desc:IsA("BasePart") then
-                        considerPart(desc, isFxFolder)
+                        considerPart(desc, isFxFolder, isLightFx)
                     end
                 end
             end
@@ -8156,6 +8187,46 @@ local function runDungeon()
                         end
                         pcall(hum.MoveTo, hum, safePos)
                         return 0.05
+                    end
+                end
+            end
+
+            -- Verified from `UnderFX.LightFX`: During LastLight, stand inside the nearest active golden `Well<i>`
+            -- (`Done ~= true` and `Snuffed ~= true`) in `workspace.RootCrownArena.LastLight` to charge it!
+            if hrp and workspace:FindFirstChild("LightFX") then
+                local crownArena = workspace:FindFirstChild("RootCrownArena")
+                local lastLight = crownArena and crownArena:FindFirstChild("LastLight")
+                if lastLight then
+                    local bestWell, bestDist = nil, math.huge
+                    for _, child in ipairs(lastLight:GetChildren()) do
+                        if child:IsA("BasePart") and child.Name:match("^Well%d+$")
+                            and child:GetAttribute("Done") ~= true
+                            and child:GetAttribute("Snuffed") ~= true
+                            and not isPosInsideHazard(child.Position, hazards)
+                        then
+                            local d = computeDistanceToTarget(hrp.Position, child.Position)
+                            if d < bestDist then
+                                bestDist = d
+                                bestWell = child
+                            end
+                        end
+                    end
+                    if bestWell then
+                        if bestDist > 3.5 then
+                            local hum = char and char:FindFirstChildOfClass("Humanoid")
+                            if hum and hum.Health > 0 then
+                                setStatus("LastLight: Moving into " .. bestWell.Name)
+                                if Config.AutoSprint then
+                                    setSprinting(true)
+                                end
+                                pcall(hum.MoveTo, hum, bestWell.Position)
+                                return 0.06
+                            end
+                        else
+                            local prog = math.round((tonumber(bestWell:GetAttribute("Progress")) or 0) * 100)
+                            setStatus(string.format("LastLight: Charging %s (%d%%)", bestWell.Name, prog))
+                            return 0.06
+                        end
                     end
                 end
             end
