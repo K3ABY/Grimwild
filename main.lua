@@ -3513,20 +3513,24 @@ local function runDungeon()
         end
         local hrpPos = hrp.Position
 
-        local function considerPart(part)
-            if not (part:IsA("BasePart") and part.Parent and part.Transparency < 0.92) then
+        local function considerPart(part, isFxFolder)
+            if not (part:IsA("BasePart") and part.Parent and part.Transparency < 0.94) then
                 return
             end
             if part.Name == "InteractionPart" or part.Name == "HumanoidRootPart" or part.Name == "ChannelRing" then
                 return
             end
-            local radius = math.max(part.Size.X, part.Size.Z) * 0.5
-            -- Target localized floor hazards (poison puddles, impact rings, bite cones: 2.2..16 studs).
-            -- Exclude giant full-arena tail-sweep wedges (> 16 studs), which are dodged via Jump rather than walking off the platform!
-            if radius < 2.2 or radius > 16 then
+            local isCyl = part:IsA("Part") and (part.Shape == Enum.PartType.Cylinder or part.Shape == Enum.PartType.Ball)
+            local radius = (part:IsA("Part") and part.Shape == Enum.PartType.Cylinder)
+                and (math.max(part.Size.Y, part.Size.Z) * 0.5)
+                or (math.max(part.Size.X, part.Size.Z) * 0.5)
+            -- Allow up to 46 studs inside boss FX folders (`CrownFX`/`LightFX`/`StormbreakFX`) so tail-sweep wedges
+            -- are dodged by walking out of their exact Oriented Bounding Box (while still jumping on "Jump" cues!).
+            local maxRadius = isFxFolder and 46 or 18
+            if radius < 1.2 or radius > maxRadius then
                 return
             end
-            if math.abs(part.Position.Y - hrpPos.Y) > 8 then
+            if math.abs(part.Position.Y - hrpPos.Y) > 10 then
                 return
             end
 
@@ -3538,33 +3542,48 @@ local function runDungeon()
                     break
                 end
             end
-            if not matched and not part.CanCollide and part.Size.Y <= 4.5 and (part.Material == Enum.Material.Neon or part.Material == Enum.Material.SmoothPlastic) then
-                -- Bright lime-green/yellow-green poison globules, puddles, impact rings, and conical bite telegraphs
+            if not matched and not part.CanCollide and (isFxFolder or part.Size.Y <= 4.5) and (part.Material == Enum.Material.Neon or part.Material == Enum.Material.SmoothPlastic) then
+                -- Bright lime-green/yellow-green poison globules, puddles, impact rings, purple Vael rings, and danger red telegraphs
                 local col = part.Color
-                local isPoisonGreen = (col.G > 0.55 and col.G > (col.B * 1.25))
+                local isPoisonGreen = (col.G > 0.50 and col.G > (col.B * 1.15))
                 local isDangerRed = (col.R > 0.65 and col.G < 0.40)
-                if isPoisonGreen or isDangerRed then
+                local isVoidPurple = isFxFolder and (col.R > 0.45 and col.B > 0.65)
+                if isPoisonGreen or isDangerRed or isVoidPurple then
                     matched = true
                 end
             end
             if matched then
-                table.insert(zones, {
-                    Part = part,
-                    Pos = part.Position,
-                    Radius = radius + 1.5,
-                })
+                if not isCyl then
+                    table.insert(zones, {
+                        Part = part,
+                        IsBox = true,
+                        CF = part.CFrame,
+                        Pos = part.Position,
+                        HalfX = part.Size.X * 0.5 + 1.8,
+                        HalfZ = part.Size.Z * 0.5 + 1.8,
+                        Radius = radius + 2.0,
+                    })
+                else
+                    table.insert(zones, {
+                        Part = part,
+                        IsBox = false,
+                        Pos = part.Position,
+                        Radius = radius + 2.0,
+                    })
+                end
             end
         end
 
         for _, folderName in ipairs({ "CrownFX", "LightFX", "StormbreakFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }) do
             local f = workspace:FindFirstChild(folderName)
             if f then
+                local isFxFolder = (folderName == "CrownFX" or folderName == "LightFX" or folderName == "StormbreakFX")
                 local scanned = 0
                 for _, desc in ipairs(f:GetDescendants()) do
                     scanned = scanned + 1
                     if scanned > 1200 then break end
                     if desc:IsA("BasePart") then
-                        considerPart(desc)
+                        considerPart(desc, isFxFolder)
                     end
                 end
             end
@@ -3577,10 +3596,17 @@ local function runDungeon()
             return false
         end
         for _, hz in ipairs(hazards) do
-            local dx = pos.X - hz.Pos.X
-            local dz = pos.Z - hz.Pos.Z
-            if (dx * dx + dz * dz) <= (hz.Radius * hz.Radius) then
-                return true
+            if hz.IsBox and hz.CF then
+                local rel = hz.CF:PointToObjectSpace(pos)
+                if math.abs(rel.X) <= hz.HalfX and math.abs(rel.Z) <= hz.HalfZ then
+                    return true
+                end
+            else
+                local dx = pos.X - hz.Pos.X
+                local dz = pos.Z - hz.Pos.Z
+                if (dx * dx + dz * dz) <= (hz.Radius * hz.Radius) then
+                    return true
+                end
             end
         end
         return false
@@ -3591,7 +3617,7 @@ local function runDungeon()
         rayParams.FilterType = Enum.RaycastFilterType.Exclude
         rayParams.FilterDescendantsInstances = char and { char } or {}
 
-        for _, dist in ipairs({ 8, 13, 18 }) do
+        for _, dist in ipairs({ 8, 14, 22, 30 }) do
             local bestPos = nil
             local bestClearance = -1
             for deg = 0, 330, 30 do
@@ -3605,7 +3631,13 @@ local function runDungeon()
                     if floorHit and floorHit.Instance and floorHit.Instance.CanCollide and marginHit and marginHit.Instance and marginHit.Instance.CanCollide then
                         local minClear = math.huge
                         for _, hz in ipairs(hazards) do
-                            local d = Vector3.new(candXZ.X - hz.Pos.X, 0, candXZ.Z - hz.Pos.Z).Magnitude - hz.Radius
+                            local d
+                            if hz.IsBox and hz.CF then
+                                local rel = hz.CF:PointToObjectSpace(candXZ)
+                                d = math.max(math.abs(rel.X) - hz.HalfX, math.abs(rel.Z) - hz.HalfZ)
+                            else
+                                d = Vector3.new(candXZ.X - hz.Pos.X, 0, candXZ.Z - hz.Pos.Z).Magnitude - hz.Radius
+                            end
                             if d < minClear then minClear = d end
                         end
                         if minClear > bestClearance then
@@ -8047,10 +8079,16 @@ local function runDungeon()
             local hazards = (Config.AutoBossDodge and hrp) and collectActiveHazardZones(hrp) or {}
             if #hazards > 0 and hrp and isPosInsideHazard(hrp.Position, hazards) then
                 local safePos = findNearestSafePosition(char, hrp.Position, hazards)
-                if safePos and Config.ClickToMoveFallback then
-                    setStatus("Boss Dodge: Stepping out of hazard...")
-                    clickToMoveToTarget(safePos, 3.0, 4.5, nil, { Game = true })
-                    return 0.08
+                if safePos then
+                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                    if hum and hum.Health > 0 then
+                        setStatus("Boss Dodge: Stepping out of hazard...")
+                        if Config.AutoSprint then
+                            setSprinting(true)
+                        end
+                        pcall(hum.MoveTo, hum, safePos)
+                        return 0.05
+                    end
                 end
             end
 
@@ -8065,7 +8103,7 @@ local function runDungeon()
                             IsBoss = false,
                             CooldownOnly = true,
                             Timeout = 18,
-                            AllowedStates = { Game = true },
+                            AllowedStates = { Game = true, Event = true, Gather = true },
                         }) then
                             return getPromptCooldown()
                         end
@@ -8470,7 +8508,16 @@ local function runDungeon()
                 lastState = state
             end
 
-            if state == "Game" then
+            local hasLiveRealTimeBoss = (workspace:FindFirstChild("CrownFX") ~= nil)
+                or (workspace:FindFirstChild("LightFX") ~= nil)
+                or (workspace:FindFirstChild("RootCrownArena") ~= nil)
+
+            if hasLiveRealTimeBoss and state ~= "Camp" and state ~= "Voting" and state ~= "Regroup" then
+                -- Real-time boss phases (CrownFX / LightFX / RootCrownArena) do NOT set UI:InRunPhase() == true!
+                -- Route directly into handleGather(true) at 50ms tick rate for instant DON'T MOVE / Jump / Poison Dodge / Stone Pull!
+                turnStartTime = nil
+                waitTime = handleGather(true)
+            elseif state == "Game" then
                 local okRP, inRP = pcall(UI.InRunPhase, UI)
                 if okRP and inRP then
                     turnStartTime = nil
