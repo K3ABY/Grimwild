@@ -2793,6 +2793,8 @@ local function runDungeon()
     local lastVoteAt = 0
     local turnStartTime = nil
     local lastPartyBuffAt = {}
+    local cachedPaleHedgeTrailFolder = nil
+    local cachedPaleHedgeTrailOrder = nil
     local lastOwnedSignature = ""
     local triggerAttempts = setmetatable({}, { __mode = "k" })
 
@@ -3060,6 +3062,14 @@ local function runDungeon()
         campSession.Traded = false
         campSession.Drank = false
         campSession.AteMeal = false
+        table.clear(rerolledDraftIds)
+        table.clear(lastPartyBuffAt)
+        -- Prune stale webhook dedupe entries across long AFK sessions while preserving active RunEnd dedupe
+        for k in pairs(webhookDedupe) do
+            if type(k) == "string" and not k:find("^RunEnd:") then
+                webhookDedupe[k] = nil
+            end
+        end
     end
 
     local function getClassProfile(unit)
@@ -3453,7 +3463,10 @@ local function runDungeon()
             local pGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
             if pGui then
                 for _, sg in ipairs(pGui:GetChildren()) do
-                    if sg:IsA("ScreenGui") and sg.Enabled and sg ~= UI.MainUI then
+                    if sg:IsA("ScreenGui") and sg.Enabled and sg ~= UI.MainUI
+                        and sg.Name ~= "Chat" and sg.Name ~= "BubbleChat" and sg.Name ~= "Freecam"
+                        and sg.Name ~= "TopbarPlus" and sg.Name ~= "Backpack" and sg.Name ~= "PlayerList"
+                    then
                         if scanGuiContainer(sg, sg.Name) == "FREEZE" then
                             return "FREEZE", sg.Name
                         end
@@ -3574,7 +3587,13 @@ local function runDungeon()
             end
         end
 
-        for _, folderName in ipairs({ "CrownFX", "LightFX", "StormbreakFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }) do
+        local hasDedicatedBossFx = (workspace:FindFirstChild("CrownFX") ~= nil)
+            or (workspace:FindFirstChild("LightFX") ~= nil)
+            or (workspace:FindFirstChild("StormbreakFX") ~= nil)
+        local hazardFolders = hasDedicatedBossFx
+            and { "CrownFX", "LightFX", "StormbreakFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects" }
+            or { "CrownFX", "LightFX", "StormbreakFX", "RootCrownArena", "IgnoreFolder", "Hazards", "Effects", "Map" }
+        for _, folderName in ipairs(hazardFolders) do
             local f = workspace:FindFirstChild(folderName)
             if f then
                 local isFxFolder = (folderName == "CrownFX" or folderName == "LightFX" or folderName == "StormbreakFX")
@@ -3612,10 +3631,16 @@ local function runDungeon()
         return false
     end
 
+    local safePosRayParams = RaycastParams.new()
+    safePosRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    local safePosRayChar = nil
+
     local function findNearestSafePosition(char, hrpPos, hazards)
-        local rayParams = RaycastParams.new()
-        rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        rayParams.FilterDescendantsInstances = char and { char } or {}
+        if char ~= safePosRayChar then
+            safePosRayChar = char
+            safePosRayParams.FilterDescendantsInstances = char and { char } or {}
+        end
+        local rayParams = safePosRayParams
 
         for _, dist in ipairs({ 8, 14, 22, 30 }) do
             local bestPos = nil
@@ -3708,9 +3733,11 @@ local function runDungeon()
     -- Stand-Off Point Near Pillars/Obstacles:
     -- Offsets targetPos 2.5-3.5 studs toward player (testing radial angles if a narrow pillar blocks the front)
     -- and ground-checks with a downward raycast so the bot never walks dead-center into a pillar or post!
+    local standPosRayParams = RaycastParams.new()
+    standPosRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
     local function computeWalkableStandPos(char, hrpPos, targetPos, stopDist, watchInst)
-        local rayParams = RaycastParams.new()
-        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        local rayParams = standPosRayParams
         local ignore = {}
         if char then table.insert(ignore, char) end
         if typeof(watchInst) == "Instance" then table.insert(ignore, watchInst) end
@@ -5852,6 +5879,12 @@ local function runDungeon()
         return nil
     end
 
+    local NON_PROACTIVE_ALLY_ACTIONS = {
+        PassWardStone = true,
+        PassToken = true,
+        CutTheVein = true,
+    }
+
     local function handleCombat()
         local isMyTurn = UI:IsMyTurn()
         local canQueueNow = false
@@ -6044,11 +6077,6 @@ local function runDungeon()
         local lowestPartyHpRatio = math.min(hpRatio, lowestAllyHpRatio)
         -- Verified via live MCP (`UI:LivingAllies()` includes self, so #livingAllies == 1 in solo and >= 2 in 2P/party!)
         local hasPartyAllies = (#livingAllies >= 2)
-        local NON_PROACTIVE_ALLY_ACTIONS = {
-            PassWardStone = true,
-            PassToken = true,
-            CutTheVein = true,
-        }
 
         local usableById = {}
         local reviveBucket = {}
@@ -7750,53 +7778,61 @@ local function runDungeon()
                 local markers = mapPale and mapPale:FindFirstChild("Markers")
                 local trailFolder = markers and markers:FindFirstChild("Trail")
                 if trailFolder and Config.ClickToMoveFallback then
-                    local rawParts = {}
-                    for _, child in ipairs(trailFolder:GetChildren()) do
-                        if child:IsA("BasePart") then
-                            table.insert(rawParts, child)
-                        end
-                    end
-                    if #rawParts > 0 then
-                        local turnBack = markers:FindFirstChild("TurnBack")
-                        local startPos = (turnBack and turnBack:IsA("BasePart")) and turnBack.Position or rawParts[1].Position
-                        local firstPart, bestStartDist = rawParts[1], math.huge
-                        for _, p in ipairs(rawParts) do
-                            local d = Vector2.new(p.Position.X - startPos.X, p.Position.Z - startPos.Z).Magnitude
-                            if d < bestStartDist then
-                                bestStartDist = d
-                                firstPart = p
+                    local ordered = (cachedPaleHedgeTrailFolder == trailFolder) and cachedPaleHedgeTrailOrder or nil
+                    if not ordered or #ordered == 0 or not ordered[1].Parent then
+                        local rawParts = {}
+                        for _, child in ipairs(trailFolder:GetChildren()) do
+                            if child:IsA("BasePart") then
+                                table.insert(rawParts, child)
                             end
                         end
-                        local ordered = { firstPart }
-                        local used = { [firstPart] = true }
-                        while #ordered < #rawParts do
-                            local prev = ordered[#ordered]
-                            local nextBest, bestD = nil, math.huge
+                        if #rawParts > 0 then
+                            local turnBack = markers:FindFirstChild("TurnBack")
+                            local startPos = (turnBack and turnBack:IsA("BasePart")) and turnBack.Position or rawParts[1].Position
+                            local firstPart, bestStartDist = rawParts[1], math.huge
                             for _, p in ipairs(rawParts) do
-                                if not used[p] then
-                                    local d = Vector2.new(p.Position.X - prev.Position.X, p.Position.Z - prev.Position.Z).Magnitude
-                                    if d < bestD then
-                                        bestD = d
-                                        nextBest = p
-                                    end
+                                local d = Vector2.new(p.Position.X - startPos.X, p.Position.Z - startPos.Z).Magnitude
+                                if d < bestStartDist then
+                                    bestStartDist = d
+                                    firstPart = p
                                 end
                             end
-                            if not nextBest then break end
-                            used[nextBest] = true
-                            table.insert(ordered, nextBest)
+                            ordered = { firstPart }
+                            local used = { [firstPart] = true }
+                            while #ordered < #rawParts do
+                                local prev = ordered[#ordered]
+                                local nextBest, bestD = nil, math.huge
+                                for _, p in ipairs(rawParts) do
+                                    if not used[p] then
+                                        local d = Vector2.new(p.Position.X - prev.Position.X, p.Position.Z - prev.Position.Z).Magnitude
+                                        if d < bestD then
+                                            bestD = d
+                                            nextBest = p
+                                        end
+                                    end
+                                end
+                                if not nextBest then break end
+                                used[nextBest] = true
+                                table.insert(ordered, nextBest)
+                            end
+                            cachedPaleHedgeTrailFolder = trailFolder
+                            cachedPaleHedgeTrailOrder = ordered
                         end
-
+                    end
+                    if ordered and #ordered > 0 then
                         local nearestIdx, nearestDist = 1, math.huge
                         for idx, p in ipairs(ordered) do
-                            local d = Vector2.new(p.Position.X - hrp.Position.X, p.Position.Z - hrp.Position.Z).Magnitude
-                            if d < nearestDist then
-                                nearestDist = d
-                                nearestIdx = idx
+                            if p and p.Parent then
+                                local d = Vector2.new(p.Position.X - hrp.Position.X, p.Position.Z - hrp.Position.Z).Magnitude
+                                if d < nearestDist then
+                                    nearestDist = d
+                                    nearestIdx = idx
+                                end
                             end
                         end
                         local targetIdx = (nearestDist <= 7.5 and nearestIdx < #ordered) and (nearestIdx + 1) or nearestIdx
                         local wpPart = ordered[targetIdx]
-                        if wpPart then
+                        if wpPart and wpPart.Parent then
                             setStatus(string.format("PaleHedge Maze: Trail %d/%d", targetIdx, #ordered))
                             clickToMoveToTarget(wpPart.Position, 5.5, 10, nil, { Gather = true })
                             return true, 0.15
@@ -7820,6 +7856,35 @@ local function runDungeon()
         end
 
         return false, nil
+    end
+
+    -- Cached Map ProximityPrompt / InteractionPart scanner (1.75s TTL; avoids repeated Map:GetDescendants() per tick)
+    local cachedMapFolder = nil
+    local cachedMapScanAt = 0
+    local cachedMapPrompts = {}
+    local cachedMapInteractionParts = {}
+
+    local function getCachedMapInteractables()
+        local mapFolder = workspace:FindFirstChild("Map")
+        if not mapFolder then
+            cachedMapFolder = nil
+            return cachedMapPrompts, cachedMapInteractionParts, nil
+        end
+        local now = os.clock()
+        if mapFolder ~= cachedMapFolder or (now - cachedMapScanAt) >= 1.75 then
+            cachedMapFolder = mapFolder
+            cachedMapScanAt = now
+            table.clear(cachedMapPrompts)
+            table.clear(cachedMapInteractionParts)
+            for _, inst in ipairs(mapFolder:GetDescendants()) do
+                if inst:IsA("ProximityPrompt") then
+                    table.insert(cachedMapPrompts, inst)
+                elseif inst.Name == "InteractionPart" then
+                    table.insert(cachedMapInteractionParts, inst)
+                end
+            end
+        end
+        return cachedMapPrompts, cachedMapInteractionParts, mapFolder
     end
 
     -- Scans Interactables, Interactions, Map, and workspace for Boss Doors ("Knock"), Bells, Altars, Gates & Levers
@@ -7999,12 +8064,15 @@ local function runDungeon()
             end
         end
 
-        local mapFolder = workspace:FindFirstChild("Map")
+        local mapPrompts, mapIntParts, mapFolder = getCachedMapInteractables()
         if mapFolder then
-            for _, inst in ipairs(mapFolder:GetDescendants()) do
-                if inst:IsA("ProximityPrompt") then
+            for _, inst in ipairs(mapPrompts) do
+                if inst and inst.Parent then
                     considerPrompt(inst, not inRunPhase)
-                elseif inst.Name == "InteractionPart" and inst.Parent then
+                end
+            end
+            for _, inst in ipairs(mapIntParts) do
+                if inst and inst.Parent then
                     considerModel(inst.Parent, not inRunPhase)
                 end
             end
@@ -8097,19 +8165,28 @@ local function runDungeon()
                 if objEntry then
                     local objInHazard = objEntry.Part and isPosInsideHazard(objEntry.Part.Position, hazards)
                     if not objInHazard then
-                        if moveAndInteract(objEntry.Model, objEntry.Prompt, {
-                            Label = objEntry.Label,
-                            AttemptKey = objEntry.Key,
-                            IsBoss = false,
-                            CooldownOnly = true,
-                            Timeout = 18,
-                            AllowedStates = { Game = true, Event = true, Gather = true },
-                        }) then
+                        -- Non-blocking short-step approach in real-time boss phases so DON'T MOVE / Jump / Poison Dodge stay responsive every 60ms!
+                        local activateRange = math.max((objEntry.Prompt and objEntry.Prompt.MaxActivationDistance) or 10, 9.5)
+                        local distToObj = (hrp and objEntry.Part) and computeDistanceToTarget(hrp.Position, objEntry.Part.Position) or 999
+                        if distToObj <= activateRange then
+                            setStatus("Boss RunPhase: Activating " .. tostring(objEntry.Label))
+                            markTriggerAttempt(objEntry.Key, true)
+                            triggerModelAndPromptsInstant(objEntry.Model, objEntry.Prompt, true)
                             return getPromptCooldown()
+                        elseif objEntry.Part then
+                            local hum = char and char:FindFirstChildOfClass("Humanoid")
+                            if hum and hum.Health > 0 then
+                                setStatus("Boss RunPhase: Moving -> " .. tostring(objEntry.Label))
+                                if Config.AutoSprint then
+                                    setSprinting(true)
+                                end
+                                pcall(hum.MoveTo, hum, objEntry.Part.Position)
+                                return 0.06
+                            end
                         end
                     else
                         setStatus("Boss RunPhase: Waiting for hazard on " .. tostring(objEntry.Label))
-                        return 0.12
+                        return 0.10
                     end
                 end
             end
@@ -8173,11 +8250,11 @@ local function runDungeon()
                 end
             end
 
-            -- Also include standalone cave SearchPrompts (e.g. Dead Thrall / Remains) in workspace.Map
-            local mapFolder = workspace:FindFirstChild("Map")
+            -- Also include standalone cave SearchPrompts (e.g. Dead Thrall / Remains) in workspace.Map (cached 1.75s TTL)
+            local mapPrompts, _, mapFolder = getCachedMapInteractables()
             if mapFolder then
-                for _, inst in ipairs(mapFolder:GetDescendants()) do
-                    if inst:IsA("ProximityPrompt") and inst.Enabled and inst.Name == "SearchPrompt" and canAttemptTrigger(inst, 3) then
+                for _, inst in ipairs(mapPrompts) do
+                    if inst and inst.Parent and inst.Enabled and inst.Name == "SearchPrompt" and canAttemptTrigger(inst, 3) then
                         local pPart = resolvePromptBasePart(inst, nil)
                         if pPart and not hasBlockedNodeAttr(pPart) then
                             local dist = hrp and computeDistanceToTarget(hrp.Position, pPart.Position) or 999
@@ -8351,10 +8428,10 @@ local function runDungeon()
             end
         end
 
-        local mapFolder = workspace:FindFirstChild("Map")
+        local mapPrompts, _, mapFolder = getCachedMapInteractables()
         if mapFolder then
-            for _, desc in ipairs(mapFolder:GetDescendants()) do
-                if desc:IsA("ProximityPrompt") and desc.Enabled then
+            for _, desc in ipairs(mapPrompts) do
+                if desc and desc.Parent and desc.Enabled then
                     local actLow = tostring(desc.ActionText or ""):lower()
                     if actLow:find("knock", 1, true) or matchesBossTriggerKeyword(tostring(desc.ActionText) .. " " .. tostring(desc.ObjectText)) then
                         local pPart = resolvePromptBasePart(desc, nil)
