@@ -5481,6 +5481,26 @@ local function runDungeon()
         return false
     end
 
+    local function getUnitEffects(unit)
+        if not (typeof(unit) == "Instance") then
+            return nil
+        end
+        local raw = unit:GetAttribute("Effects")
+        if type(raw) ~= "string" or raw == "" or raw == "{}" then
+            return nil
+        end
+        local okDec, dec = pcall(HttpService.JSONDecode, HttpService, raw)
+        if okDec and type(dec) == "table" then
+            return dec
+        end
+        return nil
+    end
+
+    local function unitHasEffect(unit, effectKey)
+        local eff = getUnitEffects(unit)
+        return eff ~= nil and eff[effectKey] ~= nil
+    end
+
     local function getSortedEnemies()
         local list = {}
         local folder = workspace:FindFirstChild("Enemies")
@@ -5507,14 +5527,20 @@ local function runDungeon()
                 local okWard, ward = pcall(UI.GetWard, UI, enemy)
                 local effHp = hp + ((okWard and type(ward) == "number") and ward or 0)
                 local coverGuard = getEnemyCoverGuard(enemy)
+                local eName = tostring(enemy:GetAttribute("Name") or enemy.Name)
+                local isLucid = unitHasEffect(enemy, "Lucid")
+                local isPrioKill = (eName == "Murder Raven" or eName == "Veinheart")
                 table.insert(list, {
                     Model = enemy,
+                    Name = eName,
                     Order = order,
                     Health = hp,
                     EffHp = effHp,
                     IsCovered = (coverGuard ~= nil),
                     CoverGuard = coverGuard,
                     ProtectingCount = protectingCounts[enemy] or 0,
+                    IsLucid = isLucid,
+                    IsPriorityKill = isPrioKill,
                 })
             end
         end
@@ -5523,6 +5549,14 @@ local function runDungeon()
             -- Always target exposed enemies (and active CoverLink protectors) before CoverLink-guarded units
             if a.IsCovered ~= b.IsCovered then
                 return not a.IsCovered
+            end
+            -- Spare Lucid Oriel whenever another non-Lucid target exists (avoids Blight recoil + grants Resolve)
+            if a.IsLucid ~= b.IsLucid then
+                return not a.IsLucid
+            end
+            -- Focus high-threat utility summons (Murder Raven steals buffs; Veinheart links damage)
+            if a.IsPriorityKill ~= b.IsPriorityKill then
+                return a.IsPriorityKill
             end
             if Config.TargetPriority == "Strongest" then
                 if a.EffHp ~= b.EffHp then
@@ -6514,6 +6548,111 @@ local function runDungeon()
             end
             turnStartTime = nil
             return Config.LoopInterval
+        end
+
+        -- 1.5. Oriel & Sable (Twins) & Monarch Boss Special Mechanics AI
+        -- A. Guard when marked by Elowen's Judgement, Crownfall, or Monarch Judged (cuts dmg to 1/3 + avoids permanent Scar!)
+        local selfMarkedJudgement = unitHasEffect(char, "TwinsJudgement")
+            or unitHasEffect(char, "TwinsCrownfall")
+            or unitHasEffect(char, "Judged")
+        if selfMarkedJudgement and Config.AutoGuard and isMyTurn and not isSubUnit then
+            local okRest, guardRest = pcall(UI.GuardRest, UI)
+            local isDrowning = char:GetAttribute("Drowning") == true
+            local isChained = char:GetAttribute("Chained") ~= nil
+            if not isDrowning and not isChained and ((okRest and guardRest or 0) < 2) then
+                setStatus("Boss AI: Guarding Judgement/Crownfall!")
+                local okG, gRes = pcall(UI.SubmitSelection, UI, {
+                    User = "Player",
+                    SelectionType = "Guard",
+                })
+                if okG and gRes then
+                    return handleCastOutcome(gRes)
+                end
+            end
+        end
+
+        -- B. Intercede for ally marked with TwinsCrownfall (when carrying Elowen's Token)
+        if usableById["Intercede"] and #livingAllies >= 2 then
+            for _, ally in ipairs(livingAllies) do
+                if ally ~= char and unitHasEffect(ally, "TwinsCrownfall") and ally:GetAttribute("Order") ~= nil then
+                    setStatus("Boss AI: Interceding Crownfall!")
+                    local okInt, intRes = pcall(UI.SubmitSelection, UI, {
+                        User = "Player",
+                        SelectionType = "Action",
+                        Selection = "Intercede",
+                        Target = ally:GetAttribute("Order"),
+                    })
+                    if okInt and intRes then
+                        return handleCastOutcome(intRes)
+                    end
+                end
+            end
+        end
+
+        -- C. PullFree on Pinioned ally (frees them from Sable's gold quills + crashes Sable's Stoop!)
+        if usableById["PullFree"] and #livingAllies >= 2 then
+            for _, ally in ipairs(livingAllies) do
+                if ally ~= char and unitHasEffect(ally, "Pinioned") and ally:GetAttribute("Order") ~= nil then
+                    setStatus("Boss AI: Pulling Free Pinioned Ally!")
+                    local okPF, pfRes = pcall(UI.SubmitSelection, UI, {
+                        User = "Player",
+                        SelectionType = "Action",
+                        Selection = "PullFree",
+                        Target = ally:GetAttribute("Order"),
+                    })
+                    if okPF and pfRes then
+                        return handleCastOutcome(pfRes)
+                    end
+                end
+            end
+        end
+
+        -- D. Take Elowen's Token from Oriel's body when healthy (grants Elowen's Ward + blocks Sable Read in party)
+        if usableById["TakeToken"] and hpRatio >= 0.45 then
+            setStatus("Boss AI: Taking Elowen's Token!")
+            local okTT, ttRes = pcall(UI.SubmitSelection, UI, {
+                User = "Player",
+                SelectionType = "Action",
+                Selection = "TakeToken",
+            })
+            if okTT and ttRes then
+                return handleCastOutcome(ttRes)
+            end
+        end
+
+        -- E. Spare Lucid Oriel if all living enemies are Lucid (grants Resolve -> frees Oriel's Spirit in Act II!)
+        if #enemies > 0 then
+            local allLucid = true
+            for _, e in ipairs(enemies) do
+                if not e.IsLucid then
+                    allLucid = false
+                    break
+                end
+            end
+            if allLucid then
+                for _, sk in ipairs(healBucket) do
+                    if hpRatio < 0.92 or sk.CanHealAllies then
+                        setStatus("Boss AI: Sparing Lucid Oriel (Heal)")
+                        local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                        if res then return handleCastOutcome(res) end
+                    end
+                end
+                for _, sk in ipairs(shieldBucket) do
+                    setStatus("Boss AI: Sparing Lucid Oriel (Shield)")
+                    local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                    if res then return handleCastOutcome(res) end
+                end
+                for _, sk in ipairs(buffBucket) do
+                    setStatus("Boss AI: Sparing Lucid Oriel (Buff)")
+                    local res = executeSkillDescriptor(sk, mana, enemies, livingAllies, fallenAllies)
+                    if res then return handleCastOutcome(res) end
+                end
+                setStatus("Boss AI: Sparing Lucid Oriel (Guard/Focus)")
+                local fbRes = forceSafeFallback(char)
+                if fbRes then return handleCastOutcome(fbRes) end
+                turnStartTime = nil
+                return Config.LoopInterval
+            end
         end
 
         -- 2. Revive Fallen Allies
@@ -7702,6 +7841,9 @@ local function runDungeon()
         Torch = true,
         TorchBracket = true,
         SecretWall = true,
+        Vendor = true,
+        ArmWrestleSeat = true,
+        LanternDock = true,
     }
     local NON_BOSS_GATHER_OBJECTS = {
         Forage = true,
@@ -7721,6 +7863,8 @@ local function runDungeon()
         CampStation = true,
         ArmWrestleSeat = true,
         LanternDock = true,
+        Villager = true,
+        Vendor = true,
     }
     local BOSS_TRIGGER_KEYWORDS = {
         "door", "gate", "bell", "altar", "shrine", "lever", "summon", "boss",
@@ -7779,15 +7923,24 @@ local function runDungeon()
                 end
             end
         end
-        if model.Name == "Villager" then
-            -- Only auto-talk to non-merchant / quest / trial NPCs (avoid looping town shopkeepers)
+        if model.Name == "Villager" or model.Name == "Vendor" or model:GetAttribute("NpcId") ~= nil then
+            -- Skip all ambient/town/shop NPCs during AFK to prevent dialogue loops!
+            -- Only allow a Villager if AutoClassUpgrade is ON and this NPC specifically matches our Class Upgrade Trial.
+            local gk = GameFolder and GameFolder:GetAttribute("GatherKind")
+            local skipAllNpcsHere = (gk == "HeartTree2" or gk == "HeartTree" or gk == "HeartDescent"
+                or gk == "Sapworks" or gk == "NightShift" or gk == "WarrenEscape"
+                or gk == "MimicHoard" or gk == "GoblinSack")
+            if skipAllNpcsHere or model.Name == "Vendor" or not Config.AutoClassUpgrade then
+                return false
+            end
+            local curCls = getCurrentClassName()
+            local alreadyPromoted = (type(ClassData) == "table" and ClassData[curCls] and type(ClassData[curCls].Parent) == "string")
+            if alreadyPromoted then
+                return false
+            end
             local npcId = tostring(model:GetAttribute("NpcId") or "")
-            local SHOP_NPCS = {
-                Bryony = true, Fennel = true, Hazel = true, Wynn = true,
-                Tamsin = true, Sorrel = true, Dunric = true, Alder = true,
-                Brenna = true, Marigold = true,
-            }
-            if SHOP_NPCS[npcId] and not matchesClassUpgradeText(npcId) then
+            local npcText = npcId .. " " .. tostring(model:GetAttribute("InteractText") or "")
+            if not matchesClassUpgradeText(npcText) then
                 return false
             end
         end
@@ -8700,6 +8853,7 @@ local function runDungeon()
                 local HEART_SKIP_KEYWORDS = {
                     "lift", "ride", "call", "crank", "hoist", "rail", "turn back", "stay",
                     "wake", "overseer", "fling", "launch", "down", "ascend", "lever", "elevator",
+                    "talk", "speak", "chat", "villager", "vendor", "shop", "trade", "npc",
                 }
                 if mapFolder then
                     for _, inst in ipairs(mapPrompts) do
@@ -8878,6 +9032,365 @@ local function runDungeon()
                 -- Do NOT fall through to walk straight toward a Y=220 gate from a lower ring
                 setStatus(string.format("HeartTree: Looking for Lift (Y=%.0f / %.0f)...", hrp.Position.Y, gateY))
                 return 0.40
+            end
+        end
+
+        -- 1.6. WORLD 2 (HOLLOW BELOW): SAPWORKS ("Pin the Foreman's Roots" + Rising Sap Escape)
+        if gatherKind == "Sapworks" and GameFolder:GetAttribute("GatherActive") ~= false and not GameFolder:GetAttribute("SapFight") and hrp then
+            local splinters = tonumber(GameFolder:GetAttribute("SapSplinters")) or 0
+            local sapWay = GameFolder:GetAttribute("SapWay") == true
+            local sapKey = GameFolder:GetAttribute("SapKey") == true
+            local drowning = LocalPlayer:GetAttribute("SapDrowning") == true
+            local rushDoor = drowning or (splinters >= 3 and sapWay) or (gatherStage >= 3)
+
+            if not rushDoor then
+                local mapPrompts, _, mapFolder = getCachedMapInteractables()
+                local sapCandidates = {}
+
+                local function inspectSapPrompt(inst, ownerModel)
+                    if not (inst and inst.Parent and inst.Enabled) then
+                        return
+                    end
+                    if isPromptBlockedBySkin(inst) or not canAttemptTrigger(inst, 3) then
+                        return
+                    end
+                    local pPart = resolvePromptBasePart(inst, ownerModel)
+                    local pPos = (inst.Parent and inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                    if not pPos or (pPart and hasBlockedNodeAttr(pPart)) then
+                        return
+                    end
+                    local fullLow = getPromptFullText(inst, pPart):lower()
+                    if fullLow:find("heart door", 1, true) or fullLow:find("step back", 1, true) then
+                        return
+                    end
+
+                    local prio = nil
+                    if splinters < 3 and (fullLow:find("knot", 1, true) or fullLow:find("splinter", 1, true) or fullLow:find("cut the roots", 1, true) or fullLow:find("pry off the bark", 1, true)) then
+                        prio = 1
+                    elseif not sapWay and not sapKey and (fullLow:find("gate key", 1, true) or fullLow:find("take the key", 1, true)) then
+                        prio = 2
+                    elseif not sapWay and (fullLow:find("pump", 1, true) or fullLow:find("wake the roots", 1, true) or fullLow:find("valve", 1, true) or fullLow:find("lever", 1, true) or fullLow:find("bar the door", 1, true)) then
+                        prio = 2
+                    elseif fullLow:find("crew picks", 1, true) then
+                        prio = 3
+                    elseif Config.AutoGather and (fullLow:find("chest", 1, true) or fullLow:find("cache", 1, true) or fullLow:find("strongbox", 1, true)) then
+                        prio = 4
+                    end
+
+                    if prio then
+                        local lbl = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or "Sapworks Objective")
+                        table.insert(sapCandidates, {
+                            Key = inst,
+                            Model = ownerModel,
+                            Prompt = inst,
+                            Label = lbl,
+                            Priority = prio,
+                            Dist = computeDistanceToTarget(hrp.Position, pPos),
+                            Height = pPos.Y,
+                        })
+                    end
+                end
+
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        local ownerM = inst and inst.Parent and inst:FindFirstAncestorOfClass("Model")
+                        if ownerM == workspace or ownerM == mapFolder then ownerM = nil end
+                        inspectSapPrompt(inst, ownerM)
+                    end
+                end
+                if folder then
+                    for _, m in ipairs(folder:GetChildren()) do
+                        if m:IsA("Model") and m.Name ~= "CaveMouth" and not hasBlockedNodeAttr(m) then
+                            local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if pr then inspectSapPrompt(pr, m) end
+                        end
+                    end
+                end
+
+                table.sort(sapCandidates, function(a, b)
+                    if a.Priority ~= b.Priority then return a.Priority < b.Priority end
+                    return a.Dist < b.Dist
+                end)
+
+                local bestSap = sapCandidates[1]
+                if bestSap then
+                    moveAndInteract(bestSap.Model, bestSap.Prompt, {
+                        Label = string.format("Sapworks (%d/3): %s", splinters, bestSap.Label),
+                        AttemptKey = bestSap.Key,
+                        MaxTries = 3,
+                        Timeout = 20,
+                        AllowedStates = { Gather = true },
+                    })
+                    return getPromptCooldown()
+                end
+            end
+            -- Fall through to Step 3 (CaveMouth -> "Open the Heart Door") when objectives done or Sap rising!
+        end
+
+        -- 1.7. WORLD 2 (HOLLOW BELOW): NIGHT SHIFT ("Stop the Dig" + Brace! Chalk Ring Dodge + Lift Down)
+        if gatherKind == "NightShift" and GameFolder:GetAttribute("GatherActive") ~= false and not GameFolder:GetAttribute("ShiftFight") and hrp then
+            -- A. Dodge active Brace! chalk rings or lurker ground hazards immediately
+            if Config.AutoBossDodge then
+                local shiftHazards = collectActiveHazardZones(hrp)
+                if #shiftHazards > 0 and isPosInsideHazard(hrp.Position, shiftHazards) then
+                    local safePos = findNearestSafePosition(char, hrp.Position, shiftHazards)
+                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                    if safePos and hum and hum.Health > 0 then
+                        setStatus("NightShift: Dodging Brace! ring")
+                        if Config.AutoSprint then setSprinting(true) end
+                        pcall(hum.MoveTo, hum, safePos)
+                        return 0.06
+                    end
+                end
+            end
+
+            -- Parse ShiftSeams to see how many seams are still digging
+            local totalSeams, stoppedSeams, brokenSeams = 0, 0, 0
+            for code in string.gmatch(tostring(GameFolder:GetAttribute("ShiftSeams") or ""), "(%a)%d+") do
+                totalSeams = totalSeams + 1
+                if code == "F" then
+                    brokenSeams = brokenSeams + 1
+                elseif code == "W" or code == "B" or code == "P" then
+                    stoppedSeams = stoppedSeams + 1
+                end
+            end
+            local activeSeams = math.max(0, totalSeams - stoppedSeams - brokenSeams)
+            local shiftEnd = tonumber(GameFolder:GetAttribute("ShiftEnd")) or math.huge
+            local timeLeft = shiftEnd - workspace:GetServerTimeNow()
+            local shouldRideLift = (totalSeams > 0 and activeSeams == 0) or (timeLeft <= 30) or (gatherStage >= 3)
+
+            if not shouldRideLift then
+                local mapPrompts, _, mapFolder = getCachedMapInteractables()
+                local shiftCandidates = {}
+
+                local function inspectShiftPrompt(inst, ownerModel)
+                    if not (inst and inst.Parent and inst.Enabled) then
+                        return
+                    end
+                    if isPromptBlockedBySkin(inst) or not canAttemptTrigger(inst, 3) then
+                        return
+                    end
+                    local pPart = resolvePromptBasePart(inst, ownerModel)
+                    local pPos = (inst.Parent and inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                    if not pPos or (pPart and hasBlockedNodeAttr(pPart)) then
+                        return
+                    end
+                    local fullLow = getPromptFullText(inst, pPart):lower()
+                    if fullLow:find("ride the lift", 1, true) or fullLow:find("step off", 1, true) then
+                        return
+                    end
+
+                    local prio = nil
+                    if fullLow:find("cocoon", 1, true) then
+                        prio = 1
+                    elseif fullLow:find("snatch the pick", 1, true) or fullLow:find("snatch", 1, true) then
+                        prio = 2
+                    elseif fullLow:find("wedge the seam", 1, true) or fullLow:find("wedge", 1, true) or fullLow:find("sap stoppers", 1, true) or inst.Name == "SapHaymaker" then
+                        prio = 3
+                    elseif Config.AutoGather and (fullLow:find("sapbloom", 1, true) or fullLow:find("strongbox", 1, true) or fullLow:find("sap vein drop", 1, true) or fullLow:find("glowcap", 1, true)) then
+                        prio = 4
+                    end
+
+                    if prio then
+                        local lbl = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or "NightShift")
+                        table.insert(shiftCandidates, {
+                            Key = inst,
+                            Model = ownerModel,
+                            Prompt = inst,
+                            Label = lbl,
+                            Priority = prio,
+                            Dist = computeDistanceToTarget(hrp.Position, pPos),
+                        })
+                    end
+                end
+
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        local ownerM = inst and inst.Parent and inst:FindFirstAncestorOfClass("Model")
+                        if ownerM == workspace or ownerM == mapFolder then ownerM = nil end
+                        inspectShiftPrompt(inst, ownerM)
+                    end
+                end
+                if folder then
+                    for _, m in ipairs(folder:GetChildren()) do
+                        if m:IsA("Model") and m.Name ~= "CaveMouth" and not hasBlockedNodeAttr(m) then
+                            local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if pr then inspectShiftPrompt(pr, m) end
+                        end
+                    end
+                end
+
+                table.sort(shiftCandidates, function(a, b)
+                    if a.Priority ~= b.Priority then return a.Priority < b.Priority end
+                    return a.Dist < b.Dist
+                end)
+
+                local bestShift = shiftCandidates[1]
+                if bestShift then
+                    moveAndInteract(bestShift.Model, bestShift.Prompt, {
+                        Label = "NightShift: " .. bestShift.Label,
+                        AttemptKey = bestShift.Key,
+                        MaxTries = 3,
+                        Timeout = 18,
+                        AllowedStates = { Gather = true },
+                    })
+                    return getPromptCooldown()
+                end
+            end
+            -- Fall through to Step 3 (CaveMouth -> "Ride the Lift Down") when seams stopped or <= 30s left!
+        end
+
+        -- 1.8. WORLD 2 (HOLLOW BELOW): WARREN ESCAPE ("The Flood" — Sprint to Exit / Climb Out)
+        if gatherKind == "WarrenEscape" and GameFolder:GetAttribute("GatherActive") ~= false and hrp then
+            if Config.AutoSprint then
+                setSprinting(true)
+            end
+            -- Prioritize CaveMouth ("Climb Out") or any enabled escape/cart/climb prompt at full sprint
+            if folder then
+                for _, m in ipairs(folder:GetChildren()) do
+                    if m.Name == "CaveMouth" and m:FindFirstChild("InteractionPart") and not hasBlockedNodeAttr(m) then
+                        if canAttemptBossTrigger(m) then
+                            moveAndInteract(m, nil, {
+                                Label = "WarrenEscape: Climb Out!",
+                                IsBoss = true,
+                                CooldownOnly = true,
+                                Timeout = 25,
+                                AllowedStates = { Gather = true },
+                            })
+                            return 0.15
+                        end
+                    end
+                end
+            end
+            local mapPrompts, _, mapFolder = getCachedMapInteractables()
+            if mapFolder then
+                local bestEsc, bestDist = nil, math.huge
+                for _, inst in ipairs(mapPrompts) do
+                    if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptBossTrigger(inst) then
+                        local pPart = resolvePromptBasePart(inst, nil)
+                        local pPos = (inst.Parent and inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                        if pPos and (not pPart or not hasBlockedNodeAttr(pPart)) then
+                            local fullLow = getPromptFullText(inst, pPart):lower()
+                            if fullLow:find("climb", 1, true) or fullLow:find("board", 1, true) or fullLow:find("cart", 1, true) or fullLow:find("escape", 1, true) or fullLow:find("exit", 1, true) then
+                                local d = computeDistanceToTarget(hrp.Position, pPos)
+                                if d < bestDist then
+                                    bestDist = d
+                                    bestEsc = { Prompt = inst, Label = tostring(inst:GetAttribute("InteractText") or inst.ActionText or "Escape") }
+                                end
+                            end
+                        end
+                    end
+                end
+                if bestEsc then
+                    moveAndInteract(nil, bestEsc.Prompt, {
+                        Label = "WarrenEscape: " .. bestEsc.Label,
+                        AttemptKey = bestEsc.Prompt,
+                        IsBoss = true,
+                        CooldownOnly = true,
+                        Timeout = 20,
+                        AllowedStates = { Gather = true },
+                    })
+                    return 0.15
+                end
+            end
+            setStatus("WarrenEscape: Escaping Flood...")
+            return 0.15
+        end
+
+        -- 1.9. MIMIC HOARD ("The Delvers' Hoard" — Safe Loose Loot Only, Avoid Mimic Chests!)
+        if gatherKind == "MimicHoard" and GameFolder:GetAttribute("GatherActive") ~= false and hrp then
+            if Config.AutoGather and gatherStage < math.min(Config.FleeGatherAtStage, 2) then
+                local mapPrompts, _, mapFolder = getCachedMapInteractables()
+                local safeHoardLoot = {}
+                local SAFE_HOARD_KEYWORDS = {
+                    "loose coin", "scattered coin", "coin pouch", "gold bar", "old ring",
+                    "strongbox", "lockjaw ring", "glint", "pouch", "coin", "pry open",
+                }
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptTrigger(inst, 3) then
+                            local pPart = resolvePromptBasePart(inst, nil)
+                            local pPos = (inst.Parent and inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                            local ownerM = inst:FindFirstAncestorOfClass("Model")
+                            local isMimicFlag = (ownerM and (ownerM:GetAttribute("Mimic") == true or ownerM:GetAttribute("IsMimic") == true or ownerM:GetAttribute("Tell") ~= nil))
+                                or (pPart and (pPart:GetAttribute("Mimic") == true or pPart:GetAttribute("Tell") ~= nil))
+                            if pPart and pPos and not isMimicFlag and not hasBlockedNodeAttr(pPart) then
+                                local fullLow = getPromptFullText(inst, pPart):lower()
+                                -- Never open suspicious generic Chests or VaultLock wheels in AFK (prevents Mimic ambush!)
+                                if not fullLow:find("chest", 1, true) and not fullLow:find("inspect", 1, true) and not fullLow:find("vault", 1, true) and not fullLow:find("wheel", 1, true) and not fullLow:find("lift", 1, true) then
+                                    for _, kw in ipairs(SAFE_HOARD_KEYWORDS) do
+                                        if fullLow:find(kw, 1, true) then
+                                            table.insert(safeHoardLoot, {
+                                                Key = inst,
+                                                Prompt = inst,
+                                                Label = tostring(inst:GetAttribute("InteractText") or inst.ActionText or "Hoard Loot"),
+                                                Dist = computeDistanceToTarget(hrp.Position, pPos),
+                                            })
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                table.sort(safeHoardLoot, function(a, b) return a.Dist < b.Dist end)
+                if safeHoardLoot[1] then
+                    moveAndInteract(nil, safeHoardLoot[1].Prompt, {
+                        Label = "MimicHoard: " .. safeHoardLoot[1].Label,
+                        AttemptKey = safeHoardLoot[1].Key,
+                        MaxTries = 3,
+                        Timeout = 16,
+                        AllowedStates = { Gather = true },
+                    })
+                    return getPromptCooldown()
+                end
+            end
+            -- Safe exit via Lift/CaveMouth without risking Mimic ambush
+            local mapPrompts, _, mapFolder = getCachedMapInteractables()
+            if mapFolder then
+                for _, inst in ipairs(mapPrompts) do
+                    if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptBossTrigger(inst) then
+                        local fullLow = getPromptFullText(inst, nil):lower()
+                        if fullLow:find("lift", 1, true) or fullLow:find("ride", 1, true) or fullLow:find("leave", 1, true) then
+                            moveAndInteract(nil, inst, {
+                                Label = "MimicHoard: Exit Lift",
+                                AttemptKey = inst,
+                                IsBoss = false,
+                                CooldownOnly = true,
+                                Timeout = 20,
+                                AllowedStates = { Gather = true },
+                            })
+                            return getPromptCooldown()
+                        end
+                    end
+                end
+            end
+            -- Fall through to Step 3 (CaveMouth Exit)
+        end
+
+        -- 1.10. GOBLIN SACK ("The Goblins Regroup" — Loot Fort then Man the Cannon before Horns!)
+        if gatherKind == "GoblinSack" and GameFolder:GetAttribute("GatherActive") ~= false and hrp then
+            if gatherStage >= 3 or not Config.AutoGather then
+                local mapPrompts, _, mapFolder = getCachedMapInteractables()
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptBossTrigger(inst) then
+                            local fullLow = getPromptFullText(inst, nil):lower()
+                            if fullLow:find("man the cannon", 1, true) or fullLow:find("cannon", 1, true) then
+                                moveAndInteract(nil, inst, {
+                                    Label = "GoblinSack: Man the Cannon",
+                                    AttemptKey = inst,
+                                    IsBoss = true,
+                                    CooldownOnly = true,
+                                    Timeout = 18,
+                                    AllowedStates = { Gather = true },
+                                })
+                                return getPromptCooldown()
+                            end
+                        end
+                    end
+                end
             end
         end
 
