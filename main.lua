@@ -3257,6 +3257,39 @@ local function runDungeon()
         return false
     end
 
+    -- Respects Grimwilds PromptSkin.ModuleScript Reason & GateText/Allowed server gates
+    local function isPromptBlockedBySkin(prompt)
+        if not (prompt and prompt.Parent) then
+            return true
+        end
+        local reason = prompt:GetAttribute("Reason")
+        if type(reason) == "string" and reason ~= "" then
+            return true
+        end
+        local gateText = prompt:GetAttribute("GateText")
+        if type(gateText) == "string" and gateText ~= "" then
+            local allowed = tostring(prompt:GetAttribute("Allowed") or "")
+            if table.find(string.split(allowed, ","), tostring(LocalPlayer.UserId)) == nil then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function getPromptFullText(prompt, fallbackPart)
+        if not prompt then
+            return ""
+        end
+        local interactTxt = tostring(prompt:GetAttribute("InteractText") or "")
+        local actTxt = tostring(prompt.ActionText or "")
+        local objTxt = tostring(prompt.ObjectText or "")
+        local pName = tostring(prompt.Name or "")
+        local partName = (fallbackPart and fallbackPart.Name) or (prompt.Parent and prompt.Parent.Name) or ""
+        local ancModel = prompt:FindFirstAncestorOfClass("Model")
+        local modelName = (ancModel and ancModel ~= workspace and ancModel.Name ~= "Map") and ancModel.Name or ""
+        return (interactTxt .. " " .. actTxt .. " " .. objTxt .. " " .. pName .. " " .. partName .. " " .. modelName)
+    end
+
     local function canAttemptTrigger(inst, maxTries)
         local rec = triggerAttempts[inst]
         if not rec then
@@ -4142,7 +4175,9 @@ local function runDungeon()
     local function resolveTargetPositionAndStopDist(model, explicitPrompt)
         local part = resolvePromptBasePart(explicitPrompt, model)
         local targetPos = nil
-        if part and part.Parent then
+        if explicitPrompt and explicitPrompt.Parent and explicitPrompt.Parent:IsA("Attachment") then
+            targetPos = explicitPrompt.Parent.WorldPosition
+        elseif part and part.Parent then
             targetPos = part.Position
         elseif model and model.Parent and model:IsA("PVInstance") then
             local okPiv, piv = pcall(model.GetPivot, model)
@@ -4156,15 +4191,19 @@ local function runDungeon()
             or (part and part.Parent and part:FindFirstChildWhichIsA("ProximityPrompt", true))
 
         local modelRange = model and tonumber(model:GetAttribute("InteractionRange"))
+        local promptUseRange = prompt and tonumber(prompt:GetAttribute("UseRange"))
         local promptMaxDist = prompt and tonumber(prompt.MaxActivationDistance)
         if promptMaxDist and (promptMaxDist > 14 or promptMaxDist <= 0) then
             promptMaxDist = 10
         end
         local rawRange = modelRange or promptMaxDist or 10
+        if promptUseRange and promptUseRange > 0 and promptUseRange < rawRange then
+            rawRange = promptUseRange
+        end
         if rawRange > 14 or rawRange <= 0 then
             rawRange = 10
         end
-        local stopDist = math.max(rawRange - 2, 6)
+        local stopDist = math.max(rawRange - 2, 5.5)
         return part, targetPos, prompt, stopDist
     end
 
@@ -4569,30 +4608,167 @@ local function runDungeon()
     end
 
     -- ========================================================================
-    -- 3. HIGH-PRIORITY INTERRUPTS (RUN BEFORE STATE MACHINE EVERY TICK)
+    -- 2.9. REAL-TIME HEARTBEAT BOSS TIMING QTE SOLVER (FORESIGHT FEINT + STRUGGLE)
     -- ========================================================================
-    local function handleInterrupts()
-        -- 0. Boss RunPhase "DON'T MOVE" Freeze & "Jump" Cue (Highest Priority — Zero Anchor/Noclip!)
-        local bossCue, bossCueSrc = detectBossRunPhaseCue()
-        if bossCue == "FREEZE" then
-            enforceBossFreezeHold(LocalPlayer.Character)
-            setStatus("Boss Freeze (DON'T MOVE): Holding Still")
-            return true, 0.04
-        elseif bossCue == "JUMP" then
-            if triggerSafeBossJump(LocalPlayer.Character) then
-                setStatus("Boss Cue (" .. tostring(bossCueSrc or "Banner") .. "): Jumping!")
+    -- Runs on RunService.Heartbeat (~60Hz) so tight boss timing windows (Sable's
+    -- Foresight Dial + 0.45s Eye skill-switch, and WardenStruggle) NEVER miss
+    -- due to main-loop LoopInterval sleep!
+    local lastFeintQteId = nil
+    local feintTriedSkills = {}
+
+    local function pickValidFeintSwitchSkill(originalActId, triedMap)
+        local char = LocalPlayer.Character
+        local hp = char and (tonumber(char:GetAttribute("Health")) or 100) or 100
+        local mana = char and (tonumber(char:GetAttribute("Mana")) or 0) or 0
+        local rage = char and (tonumber(char:GetAttribute("Rage")) or 0) or 0
+
+        local okCd, cdTbl = pcall(UI.GetCooldowns, UI)
+        local cooldowns = (okCd and type(cdTbl) == "table") and cdTbl or {}
+
+        local upgrades = {}
+        if char then
+            local okUp, rawUp = pcall(char.GetAttribute, char, "Upgrades")
+            if okUp and type(rawUp) == "string" and rawUp ~= "" then
+                local okDec, dec = pcall(HttpService.JSONDecode, HttpService, rawUp)
+                if okDec and type(dec) == "table" then
+                    upgrades = dec
+                end
             end
         end
 
-        -- 1. WardenStruggle & CovenStruggle QTE (Real-Time Server-Synced Exact Center — Guaranteed "Great")
-        -- Reset firedStruggleIds as soon as carry/struggle ends so repeated carries reusing StruggleId=1,2... never stall!
-        local char = LocalPlayer.Character
-        local isCarriedNow = (char ~= nil and (char:GetAttribute("Carried") == true or char:GetAttribute("StruggleProgress") ~= nil))
-        if not isCarriedNow then
-            if next(firedStruggleIds) ~= nil then
-                table.clear(firedStruggleIds)
+        local hushedSet = nil
+        local rawHushed = nil
+        if char then
+            local okH, rH = pcall(char.GetAttribute, char, "Hushed")
+            if okH then
+                rawHushed = rH
+                if type(rH) == "string" and rH ~= "" then
+                    hushedSet = {}
+                    for tok in string.gmatch(rH, "[^,]+") do
+                        local clean = tok:gsub("^%s+", ""):gsub("%s+$", "")
+                        if clean ~= "" then
+                            hushedSet[clean] = true
+                        end
+                    end
+                end
             end
-        elseif Config.AutoStruggleQTE
+        end
+
+        local okAllies, livingAllies = pcall(UI.LivingAllies, UI)
+        local allyCount = (okAllies and type(livingAllies) == "table") and #livingAllies or 1
+
+        local owned = discoverOwnedActions(true)
+        local offensivePick = nil
+        local fallbackPick = nil
+
+        for _, actId in ipairs(owned) do
+            if actId ~= originalActId and not triedMap[actId] then
+                local info = ActionData[actId]
+                local cd = cooldowns[actId] or 0
+                local isHushed = (hushedSet and hushedSet[actId] == true)
+                    or (rawHushed == true and info and (info.ManaCost or 0) > 0)
+
+                if info
+                    and not info.Picks
+                    and cd <= 0
+                    and not isHushed
+                    and not (info.PairOnly and allyCount < 2)
+                    and not (info.HealthCost and hp <= info.HealthCost)
+                then
+                    local affordable = false
+                    local okCost, costTbl = pcall(UI.DeckCost, UI, actId, info, upgrades, mana)
+                    if okCost and type(costTbl) == "table" then
+                        affordable = (costTbl.Affordable == true)
+                    else
+                        local manaOk = (not info.ManaCost or mana >= info.ManaCost)
+                        local rageOk = (not info.RageCost or rage >= info.RageCost)
+                            and (not info.RageMin or rage >= info.RageMin)
+                        affordable = manaOk and rageOk
+                    end
+
+                    if affordable then
+                        if not info.SelfCast and not info.AllyTarget and actId ~= "Guard" then
+                            offensivePick = offensivePick or actId
+                        else
+                            fallbackPick = fallbackPick or actId
+                        end
+                    end
+                end
+            end
+        end
+
+        return offensivePick or fallbackPick
+    end
+
+    table.insert(Connections, RunService.Heartbeat:Connect(function()
+        if not Running then
+            return
+        end
+
+        -- A. Sable Foresight Feint QTE ("He Reads You" Dial + Eye Skill Switch)
+        local foresight = UI and UI.Foresight
+        if Config.AutoMinigame and type(foresight) == "table" and type(foresight.State) == "table" then
+            local fState = foresight.State
+            local fId = fState.Id
+            if fId ~= nil then
+                if fId ~= lastFeintQteId then
+                    lastFeintQteId = fId
+                    table.clear(feintTriedSkills)
+                end
+
+                local serverNow = workspace:GetServerTimeNow()
+                if fState.Stage == "Dial" and not fState.Pressed then
+                    local fStart = tonumber(fState.Start)
+                    local fPeriod = tonumber(fState.Period)
+                    local fCentre = tonumber(fState.Centre) or 0.5
+                    local fHalf = math.max(tonumber(fState.Half) or 0.06, 0.01)
+                    if fStart and fPeriod and fPeriod > 0 and serverNow <= (fStart + math.max(fPeriod, 0.2) * 2.5 + 1.5) then
+                        local targetTime = fStart + (fCentre * fPeriod)
+                        if serverNow >= math.max(fStart - 0.05, targetTime - 0.008) then
+                            fState.Pressed = true
+                            local exactProgress = math.clamp(
+                                (serverNow - fStart) / fPeriod,
+                                math.max(0, fCentre - fHalf * 0.5),
+                                fCentre + fHalf * 0.5
+                            )
+                            setStatus("Foresight QTE: Perfect Dial Read!")
+                            if PlayerRequest then
+                                pcall(function()
+                                    PlayerRequest:FireServer("FeintPress", fId, exactProgress)
+                                end)
+                            end
+                        else
+                            setStatus("Foresight QTE: Syncing Dial...")
+                        end
+                    end
+                elseif fState.Stage == "Eye" and not fState.Sent then
+                    local snapAt = tonumber(fState.SnapAt) or serverNow
+                    local winLen = math.max(tonumber(fState.Window) or 0.45, 0.25)
+                    if serverNow >= (snapAt + 0.015) and serverNow <= (snapAt + winLen + 0.25) then
+                        local altSkill = pickValidFeintSwitchSkill(fState.Original, feintTriedSkills)
+                        if altSkill then
+                            feintTriedSkills[altSkill] = true
+                            setStatus("Foresight QTE: Outwitting -> " .. tostring(altSkill))
+                            if type(foresight.Grab) == "function" then
+                                pcall(foresight.Grab, foresight, altSkill)
+                            end
+                            if not fState.Sent and PlayerRequest then
+                                fState.Sent = true
+                                pcall(function()
+                                    PlayerRequest:FireServer("FeintSwitch", fId, altSkill, workspace:GetServerTimeNow())
+                                end)
+                            end
+                        end
+                    elseif serverNow < snapAt then
+                        setStatus("Foresight QTE: Waiting for Eye...")
+                    end
+                end
+            end
+        end
+
+        -- B. WardenStruggle / CovenStruggle QTE (Exact Server-Synced Center on Heartbeat)
+        local char = LocalPlayer.Character
+        if Config.AutoStruggleQTE
             and char
             and char:GetAttribute("Carried") == true
             and char:GetAttribute("StruggleProgress") ~= nil
@@ -4610,75 +4786,54 @@ local function runDungeon()
             if struggleId ~= nil
                 and not firedStruggleIds[struggleId]
                 and serverNow >= (struggleStart - 0.05)
-                and serverNow >= math.max(struggleStart, targetServerTime - 0.015)
+                and serverNow >= math.max(struggleStart, targetServerTime - 0.008)
             then
                 firedStruggleIds[struggleId] = true
                 setStatus("Struggle QTE: Perfect Hit!")
-                pcall(function()
-                    PlayerRequest:FireServer("WardenStruggle", struggleId, exactCenter)
-                end)
-            else
-                setStatus("Struggle QTE: Syncing Dial...")
+                if PlayerRequest then
+                    pcall(function()
+                        PlayerRequest:FireServer("WardenStruggle", struggleId, exactCenter)
+                    end)
+                end
             end
+        end
+    end))
+
+    -- ========================================================================
+    -- 3. HIGH-PRIORITY INTERRUPTS (RUN BEFORE STATE MACHINE EVERY TICK)
+    -- ========================================================================
+    local function handleInterrupts()
+        -- 0. Boss RunPhase "DON'T MOVE" Freeze & "Jump" Cue (Highest Priority — Zero Anchor/Noclip!)
+        local bossCue, bossCueSrc = detectBossRunPhaseCue()
+        if bossCue == "FREEZE" then
+            enforceBossFreezeHold(LocalPlayer.Character)
+            setStatus("Boss Freeze (DON'T MOVE): Holding Still")
+            return true, 0.04
+        elseif bossCue == "JUMP" then
+            if triggerSafeBossJump(LocalPlayer.Character) then
+                setStatus("Boss Cue (" .. tostring(bossCueSrc or "Banner") .. "): Jumping!")
+            end
+        end
+
+        -- 1. WardenStruggle & CovenStruggle QTE (Handled frame-accurately by Heartbeat QTE Solver; pause main loop while active)
+        local char = LocalPlayer.Character
+        local isCarriedNow = (char ~= nil and (char:GetAttribute("Carried") == true or char:GetAttribute("StruggleProgress") ~= nil))
+        if not isCarriedNow then
+            if next(firedStruggleIds) ~= nil then
+                table.clear(firedStruggleIds)
+            end
+        elseif Config.AutoStruggleQTE
+            and char
+            and char:GetAttribute("Carried") == true
+            and char:GetAttribute("StruggleProgress") ~= nil
+            and char:GetAttribute("StruggleSealed") ~= true
+        then
             return true, 0.025
         end
 
-        -- 1b. Foresight Feint QTE ("He Reads You" Boss Dial + Skill Switch — Defensively Guarded)
-        local foresight = UI.Foresight
-        if Config.AutoMinigame and type(foresight) == "table" and type(foresight.State) == "table" then
-            local fState = foresight.State
-            local fId = fState.Id
-            local serverNow = workspace:GetServerTimeNow()
-            if fId ~= nil and fState.Stage == "Dial" and not fState.Pressed then
-                local fStart = tonumber(fState.Start)
-                local fPeriod = tonumber(fState.Period)
-                local fCentre = tonumber(fState.Centre) or 0.5
-                if fStart and fPeriod and fPeriod > 0 and serverNow <= (fStart + math.max(fPeriod, 0.2) * 2.5 + 1.5) then
-                    if serverNow >= math.max(fStart - 0.05, fStart + (fCentre * math.max(fPeriod, 0.1)) - 0.015) then
-                        fState.Pressed = true
-                        setStatus("Foresight QTE: Perfect Dial Read!")
-                        if PlayerRequest then
-                            pcall(function()
-                                PlayerRequest:FireServer("FeintPress", fId, fCentre)
-                            end)
-                        end
-                    else
-                        setStatus("Foresight QTE: Syncing Dial...")
-                    end
-                    return true, 0.015
-                end
-            elseif fId ~= nil and fState.Stage == "Eye" and not fState.Sent then
-                local snapAt = tonumber(fState.SnapAt) or serverNow
-                if serverNow <= (snapAt + 2.5) then
-                    if serverNow >= snapAt then
-                        local owned = discoverOwnedActions(true)
-                        local altSkill = nil
-                        for _, actId in ipairs(owned) do
-                            local info = ActionData[actId]
-                            if actId ~= fState.Original and info and not info.Picks then
-                                altSkill = actId
-                                break
-                            end
-                        end
-                        if altSkill then
-                            setStatus("Foresight QTE: Switching -> " .. tostring(altSkill))
-                            if type(foresight.Grab) == "function" then
-                                pcall(foresight.Grab, foresight, altSkill)
-                            end
-                            if not fState.Sent and PlayerRequest then
-                                fState.Sent = true
-                                pcall(function()
-                                    PlayerRequest:FireServer("FeintSwitch", fId, altSkill, workspace:GetServerTimeNow())
-                                end)
-                            end
-                            return true, 0.02
-                        end
-                        -- If player has no alternate skill to switch to, do NOT block normal combat loop!
-                    else
-                        return true, 0.02
-                    end
-                end
-            end
+        -- 1b. Foresight Feint QTE ("He Reads You" Sable Boss Dial + Eye Skill Switch — Handled frame-accurately on Heartbeat)
+        if Config.AutoMinigame and isForesightStateActive() then
+            return true, 0.02
         end
 
         -- 1b2. Auto-dismiss optional camp overlays (`FortuneDeck`, `EclipseForge`) & pause cleanly during boss cutscenes
@@ -7532,6 +7687,13 @@ local function runDungeon()
         Chest = true,
         Corpse = true,
         Remains = true,
+        Glint = true,
+        Hoard = true,
+        Larder = true,
+        Knot = true,
+        Whetstone = true,
+        Candle = true,
+        Holdout = true,
     }
     local EXCLUDED_GATHER_MODELS = {
         BountyBoard = true,
@@ -7566,11 +7728,15 @@ local function runDungeon()
         "winch", "gong", "pedestal", "reliquary", "pit", "nave", "spire", "throne",
         "knock", "roadhouse", "well", "ember", "brazier", "cauldron", "open", "enter",
         "stone", "ward", "pillar", "socket", "obelisk", "totem", "crystal", "pull", "chain",
+        "wake", "overseer", "cathedral", "lift", "hoist", "ascend", "crank",
     }
 
     local lastWrestleTapAt = 0
     local lastStealthCrouchAt = 0
     local lastMaskToggleAt = 0
+    local lastHeartLiftRideAt = 0
+    local lastHeartLiftStartY = nil
+    local lastHeartLiftCallAt = 0
 
     local function matchesBossTriggerKeyword(str)
         if type(str) ~= "string" or str == "" then
@@ -7986,6 +8152,9 @@ local function runDungeon()
             if not canAttemptBossTrigger(prompt) then
                 return
             end
+            if isPromptBlockedBySkin(prompt) then
+                return
+            end
 
             -- Never treat standard gather loot nodes (Forage/Vein/WebSack/Search/etc.) as Boss Triggers!
             local intFolder = workspace:FindFirstChild("Interactables")
@@ -8011,17 +8180,19 @@ local function runDungeon()
                 return
             end
 
-            local actLow = tostring(prompt.ActionText or ""):lower()
-            if not inRunPhase and (actLow == "search" or actLow == "take torch" or actLow == "unlock" or actLow == "cluck") then
+            local interactAttr = tostring(prompt:GetAttribute("InteractText") or "")
+            local actLow = tostring((interactAttr ~= "" and interactAttr) or prompt.ActionText or ""):lower()
+            if not inRunPhase and (actLow == "search" or actLow == "take torch" or actLow == "unlock" or actLow == "cluck" or actLow:find("hold rail", 1, true)) then
                 return
             end
 
-            local promptLabel = (prompt.ObjectText ~= "" and (prompt.ActionText .. " " .. prompt.ObjectText))
+            local promptLabel = (interactAttr ~= "" and interactAttr)
+                or (prompt.ObjectText ~= "" and (prompt.ActionText .. " " .. prompt.ObjectText))
                 or (prompt.ActionText ~= "" and prompt.ActionText)
                 or (part and part.Name)
                 or prompt.Name
 
-            local combinedTxt = tostring(prompt.ActionText) .. " " .. tostring(prompt.ObjectText) .. " " .. tostring(part and part.Name or "") .. " " .. tostring(prompt.Name)
+            local combinedTxt = getPromptFullText(prompt, part)
             local hasKeyword = matchesBossTriggerKeyword(combinedTxt)
             if requireBossKeyword and not isBossArena and not hasKeyword then
                 return
@@ -8337,6 +8508,378 @@ local function runDungeon()
         end
 
         local gatherStage = GameFolder:GetAttribute("GatherStage") or 1
+        local gatherKind = GameFolder:GetAttribute("GatherKind")
+
+        -- 1.5. WORLD 1 FINAL BOSS UPDATE: THE HEART TREE (`HeartTree2` / `HeartTree`) & POST-BOSS `HeartDescent`
+        -- Ring-aware looting per floor (Rings = {55, 110, 165, 220}), Lift ascent to Cathedral ("Wake the Overseer"),
+        -- and post-boss Elowen's Crown carry -> CrownSocket -> Lift descent!
+        if gatherKind == "HeartDescent" and GameFolder:GetAttribute("GatherActive") ~= false and hrp then
+            local mapPrompts, _, mapFolder = getCachedMapInteractables()
+            local socketCandidate = nil
+            local crownCandidate = nil
+            local liftCandidate = nil
+
+            local function inspectDescentPrompt(inst, ownerModel)
+                if not (inst and inst.Parent and inst.Enabled) then
+                    return
+                end
+                if isPromptBlockedBySkin(inst) then
+                    return
+                end
+                local pPart = resolvePromptBasePart(inst, ownerModel)
+                local pPos = (inst.Parent and inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                if not pPos or (pPart and hasBlockedNodeAttr(pPart)) then
+                    return
+                end
+                local fullLow = getPromptFullText(inst, pPart):lower()
+                local dist = computeDistanceToTarget(hrp.Position, pPos)
+                local entry = {
+                    Key = inst,
+                    Model = ownerModel,
+                    Prompt = inst,
+                    Part = pPart,
+                    Pos = pPos,
+                    Dist = dist,
+                    Label = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or inst.Name),
+                }
+
+                local isSocket = fullLow:find("crownsocket", 1, true)
+                    or fullLow:find("socket", 1, true)
+                    or fullLow:find("place", 1, true)
+                    or fullLow:find("seat", 1, true)
+                    or fullLow:find("return", 1, true)
+                    or (fullLow:find("crown", 1, true) and (fullLow:find("lift", 1, true) or fullLow:find("set ", 1, true)))
+                local isCrownTake = (not isSocket)
+                    and (fullLow:find("crown", 1, true) or fullLow:find("take", 1, true) or fullLow:find("pick", 1, true))
+                    and not fullLow:find("lift", 1, true)
+                    and not fullLow:find("ride", 1, true)
+                local isLift = (not isSocket) and (not isCrownTake)
+                    and (fullLow:find("lift", 1, true) or fullLow:find("ride", 1, true) or fullLow:find("descend", 1, true) or fullLow:find("down", 1, true))
+
+                if isSocket and canAttemptBossTrigger(inst) then
+                    if not socketCandidate or dist < socketCandidate.Dist then
+                        socketCandidate = entry
+                    end
+                elseif isCrownTake and canAttemptBossTrigger(inst) then
+                    if not crownCandidate or dist < crownCandidate.Dist then
+                        crownCandidate = entry
+                    end
+                elseif isLift and canAttemptBossTrigger(inst) then
+                    if not liftCandidate or dist < liftCandidate.Dist then
+                        liftCandidate = entry
+                    end
+                end
+            end
+
+            if folder then
+                for _, m in ipairs(folder:GetChildren()) do
+                    if m:IsA("Model") and not hasBlockedNodeAttr(m) then
+                        local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if pr then
+                            inspectDescentPrompt(pr, m)
+                        end
+                    end
+                end
+            end
+            if mapFolder then
+                for _, inst in ipairs(mapPrompts) do
+                    local ownerM = inst and inst.Parent and inst:FindFirstAncestorOfClass("Model")
+                    if ownerM == workspace or ownerM == mapFolder then ownerM = nil end
+                    inspectDescentPrompt(inst, ownerM)
+                end
+            end
+
+            if socketCandidate then
+                moveAndInteract(socketCandidate.Model, socketCandidate.Prompt, {
+                    Label = "Place Elowen's Crown",
+                    AttemptKey = socketCandidate.Key,
+                    IsBoss = true,
+                    CooldownOnly = true,
+                    Timeout = 24,
+                    AllowedStates = { Gather = true },
+                })
+                return getPromptCooldown()
+            elseif crownCandidate then
+                moveAndInteract(crownCandidate.Model, crownCandidate.Prompt, {
+                    Label = "Take Elowen's Crown",
+                    AttemptKey = crownCandidate.Key,
+                    IsBoss = true,
+                    CooldownOnly = true,
+                    Timeout = 24,
+                    AllowedStates = { Gather = true },
+                })
+                return getPromptCooldown()
+            elseif liftCandidate then
+                moveAndInteract(liftCandidate.Model, liftCandidate.Prompt, {
+                    Label = "Ride Lift Down",
+                    AttemptKey = liftCandidate.Key,
+                    IsBoss = true,
+                    CooldownOnly = true,
+                    Timeout = 20,
+                    AllowedStates = { Gather = true },
+                })
+                return getPromptCooldown()
+            end
+
+            -- Stand on the lift platform (`Car` / `CrownSocket` / `CaveMouth`) while it descends
+            if mapFolder then
+                local liftTargetPart = mapFolder:FindFirstChild("Car", true) or mapFolder:FindFirstChild("CrownSocket", true)
+                local targetPart = liftTargetPart and (liftTargetPart:IsA("BasePart") and liftTargetPart or liftTargetPart:FindFirstChildWhichIsA("BasePart", true))
+                if targetPart and Config.ClickToMoveFallback and computeDistanceToTarget(hrp.Position, targetPart.Position) > 7.5 then
+                    setStatus("HeartDescent: Boarding Lift...")
+                    clickToMoveToTarget(targetPart.Position, 5.5, 14, nil, { Gather = true })
+                    return 0.20
+                end
+            end
+            setStatus("HeartDescent: Riding Lift Down...")
+            return 0.35
+        end
+
+        if (gatherKind == "HeartTree2" or gatherKind == "HeartTree") and GameFolder:GetAttribute("GatherActive") ~= false and hrp then
+            local now = os.clock()
+            -- Stay still while the lift is actively carrying us upward so we never walk off!
+            local risingOnLift = (hrp.AssemblyLinearVelocity.Y > 3.5)
+                or (lastHeartLiftRideAt > 0 and (now - lastHeartLiftRideAt) < 2.2 and lastHeartLiftStartY and (hrp.Position.Y - lastHeartLiftStartY) > 1.5)
+            if risingOnLift then
+                stopAllMovement()
+                setStatus(string.format("HeartTree: Riding Lift Up (Y=%.0f)...", hrp.Position.Y))
+                return 0.15
+            end
+
+            local RING_Y_TOL = 28
+            local gateMouth, gatePart = nil, nil
+            if folder then
+                for _, m in ipairs(folder:GetChildren()) do
+                    if m.Name == "CaveMouth" and m:GetAttribute("Exit") == "Gate" and not hasBlockedNodeAttr(m) then
+                        gateMouth = m
+                        gatePart = m:FindFirstChild("InteractionPart") or m:FindFirstChildWhichIsA("BasePart", true)
+                        break
+                    end
+                end
+            end
+            local gateY = (gatePart and gatePart.Position.Y) or (gatherKind == "HeartTree" and 370 or 220)
+            local onTopRing = (gateY - hrp.Position.Y) <= RING_Y_TOL
+
+            local mapPrompts, _, mapFolder = getCachedMapInteractables()
+
+            -- A. Collect reachable loot/interactables on the CURRENT ring first before riding the lift up!
+            if Config.AutoGather and gatherStage < Config.FleeGatherAtStage then
+                local ringLoot = {}
+                if folder then
+                    for _, model in ipairs(folder:GetChildren()) do
+                        if model:IsA("Model") and not EXCLUDED_GATHER_MODELS[model.Name] then
+                            local isFeatModel = (model.Name == "Feat")
+                            local allowFeat = isFeatModel and Config.AutoMinigame and (model:GetAttribute("FeatKind") ~= "Run")
+                            local isBossOnly = (not GATHER_NODE_NAMES[model.Name]) and (not isFeatModel) and matchesBossTriggerKeyword(model.Name)
+                            if (GATHER_NODE_NAMES[model.Name] or allowFeat or (not isFeatModel and not isBossOnly))
+                                and isInteractableUsable(model, 3)
+                            then
+                                local iPart = model:FindFirstChild("InteractionPart")
+                                if iPart and math.abs(iPart.Position.Y - hrp.Position.Y) <= RING_Y_TOL then
+                                    local dist = computeDistanceToTarget(hrp.Position, iPart.Position)
+                                    local kindAttr = tostring(model:GetAttribute("Kind") or "")
+                                    local dispLabel = (kindAttr ~= "" and (model.Name .. " (" .. kindAttr .. ")")) or model.Name
+                                    table.insert(ringLoot, {
+                                        Key = model,
+                                        Model = model,
+                                        Prompt = nil,
+                                        Label = dispLabel,
+                                        Dist = dist,
+                                    })
+                                end
+                            end
+                        end
+                    end
+                end
+
+                local HEART_LOOT_KEYWORDS = {
+                    "search", "pick", "take", "open", "cut", "pry", "grab", "free", "light",
+                    "return", "calm", "pod", "knot", "whetstone", "candle", "larder",
+                    "holdout", "cache", "chest", "glint", "hoard", "loot", "acorn", "chime", "clutch",
+                }
+                local HEART_SKIP_KEYWORDS = {
+                    "lift", "ride", "call", "crank", "hoist", "rail", "turn back", "stay",
+                    "wake", "overseer", "fling", "launch", "down", "ascend", "lever", "elevator",
+                }
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptTrigger(inst, 3) then
+                            local pPart = resolvePromptBasePart(inst, nil)
+                            local pPos = (inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                            if pPart and pPos and not hasBlockedNodeAttr(pPart) and math.abs(pPos.Y - hrp.Position.Y) <= RING_Y_TOL then
+                                local fullLow = getPromptFullText(inst, pPart):lower()
+                                local skipIt = false
+                                for _, sk in ipairs(HEART_SKIP_KEYWORDS) do
+                                    if fullLow:find(sk, 1, true) then
+                                        skipIt = true
+                                        break
+                                    end
+                                end
+                                if not skipIt then
+                                    local isLoot = (inst.Name == "SearchPrompt")
+                                    if not isLoot then
+                                        for _, lk in ipairs(HEART_LOOT_KEYWORDS) do
+                                            if fullLow:find(lk, 1, true) then
+                                                isLoot = true
+                                                break
+                                            end
+                                        end
+                                    end
+                                    if isLoot then
+                                        local lbl = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or "Collect")
+                                        table.insert(ringLoot, {
+                                            Key = inst,
+                                            Model = nil,
+                                            Prompt = inst,
+                                            Label = lbl,
+                                            Dist = computeDistanceToTarget(hrp.Position, pPos),
+                                        })
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+
+                table.sort(ringLoot, function(a, b) return a.Dist < b.Dist end)
+                local pickedLoot = ringLoot[1]
+                if pickedLoot then
+                    moveAndInteract(pickedLoot.Model, pickedLoot.Prompt, {
+                        Label = "HeartTree: " .. pickedLoot.Label,
+                        AttemptKey = pickedLoot.Key,
+                        MaxTries = 3,
+                        Timeout = 16,
+                        AllowedStates = { Gather = true },
+                    })
+                    return getPromptCooldown()
+                end
+            end
+
+            -- B. Not on the Cathedral ring yet -> Find and ride the Lift UP to the next ring!
+            if Config.AutoSummonBoss and not onTopRing then
+                local liftCandidates = {}
+                local function considerHeartLiftPrompt(inst, ownerModel)
+                    if not (inst and inst.Parent and inst.Enabled) then
+                        return
+                    end
+                    if isPromptBlockedBySkin(inst) or not canAttemptBossTrigger(inst) then
+                        return
+                    end
+                    local pPart = resolvePromptBasePart(inst, ownerModel)
+                    local pPos = (inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
+                    if not pPos or (pPart and hasBlockedNodeAttr(pPart)) then
+                        return
+                    end
+                    if math.abs(pPos.Y - hrp.Position.Y) > RING_Y_TOL then
+                        return
+                    end
+                    local fullLow = getPromptFullText(inst, pPart):lower()
+                    if fullLow:find("turn back", 1, true) or fullLow:find("stay", 1, true) or fullLow:find("hold rail", 1, true) or fullLow:find("rail", 1, true) then
+                        return
+                    end
+                    local isDown = fullLow:find("down", 1, true) or fullLow:find("lower", 1, true) or fullLow:find("descend", 1, true)
+                    local isCall = fullLow:find("call", 1, true)
+                    local isLiftWord = fullLow:find("lift", 1, true)
+                        or fullLow:find("ride", 1, true)
+                        or fullLow:find("ascend", 1, true)
+                        or fullLow:find("hoist", 1, true)
+                        or fullLow:find("crank", 1, true)
+                        or fullLow:find("elevator", 1, true)
+                        or fullLow:find("cage", 1, true)
+                        or fullLow:find("go up", 1, true)
+                        or fullLow:find("send up", 1, true)
+                        or fullLow:find("up", 1, true)
+                        or fullLow:find("lever", 1, true)
+                    local isFling = fullLow:find("fling", 1, true) or fullLow:find("launch", 1, true)
+
+                    local prio = nil
+                    local kindTag = "Ride"
+                    if isCall and (isLiftWord or fullLow:find("car", 1, true) or fullLow:find("platform", 1, true)) then
+                        prio = 2
+                        kindTag = "Call"
+                    elseif isLiftWord and not isDown then
+                        prio = 1
+                        kindTag = "Ride"
+                    elseif isFling then
+                        prio = 3
+                        kindTag = "Fling"
+                    end
+                    if not prio then
+                        return
+                    end
+                    local lbl = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or "Ride Lift Up")
+                    table.insert(liftCandidates, {
+                        Key = inst,
+                        Model = ownerModel,
+                        Prompt = inst,
+                        Part = pPart,
+                        Label = lbl,
+                        Kind = kindTag,
+                        Priority = prio,
+                        Dist = computeDistanceToTarget(hrp.Position, pPos),
+                    })
+                end
+
+                if mapFolder then
+                    for _, inst in ipairs(mapPrompts) do
+                        local ownerM = inst and inst.Parent and inst:FindFirstAncestorOfClass("Model")
+                        if ownerM == workspace or ownerM == mapFolder then ownerM = nil end
+                        considerHeartLiftPrompt(inst, ownerM)
+                    end
+                end
+                if folder then
+                    for _, m in ipairs(folder:GetChildren()) do
+                        if m:IsA("Model") and m.Name ~= "CaveMouth" and not hasBlockedNodeAttr(m) then
+                            local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if pr then
+                                considerHeartLiftPrompt(pr, m)
+                            end
+                        end
+                    end
+                end
+
+                table.sort(liftCandidates, function(a, b)
+                    if a.Priority ~= b.Priority then
+                        return a.Priority < b.Priority
+                    end
+                    return a.Dist < b.Dist
+                end)
+
+                local bestLift = liftCandidates[1]
+                if bestLift then
+                    local okLift = moveAndInteract(bestLift.Model, bestLift.Prompt, {
+                        Label = "HeartTree Lift (" .. bestLift.Label .. ")",
+                        AttemptKey = bestLift.Key,
+                        IsBoss = true,
+                        CooldownOnly = true,
+                        Timeout = 22,
+                        AllowedStates = { Gather = true },
+                    })
+                    if okLift then
+                        if bestLift.Kind == "Ride" then
+                            lastHeartLiftRideAt = os.clock()
+                            lastHeartLiftStartY = hrp.Position.Y
+                            setStatus("HeartTree: Riding Lift Up...")
+                            return 0.45
+                        elseif bestLift.Kind == "Call" then
+                            lastHeartLiftCallAt = os.clock()
+                            setStatus("HeartTree: Calling Lift...")
+                            return 0.85
+                        end
+                        return getPromptCooldown()
+                    end
+                end
+
+                -- If we just called the lift, wait briefly on this ring instead of walking toward the Y=220 Boss Gate!
+                if (os.clock() - lastHeartLiftCallAt) < 12 then
+                    setStatus("HeartTree: Waiting for Lift...")
+                    return 0.40
+                end
+                -- Do NOT fall through to walk straight toward a Y=220 gate from a lower ring
+                setStatus(string.format("HeartTree: Looking for Lift (Y=%.0f / %.0f)...", hrp.Position.Y, gateY))
+                return 0.40
+            end
+        end
 
         -- 2. All Cave Loot & Feat Nodes via Unified moveAndInteract (Closest Distance First!)
         if Config.AutoGather and gatherStage < Config.FleeGatherAtStage and GameFolder:GetAttribute("GatherActive") ~= false then
@@ -8551,9 +9094,10 @@ local function runDungeon()
         local mapPrompts, _, mapFolder = getCachedMapInteractables()
         if mapFolder then
             for _, desc in ipairs(mapPrompts) do
-                if desc and desc.Parent and desc.Enabled then
-                    local actLow = tostring(desc.ActionText or ""):lower()
-                    if actLow:find("knock", 1, true) or matchesBossTriggerKeyword(tostring(desc.ActionText) .. " " .. tostring(desc.ObjectText)) then
+                if desc and desc.Parent and desc.Enabled and not isPromptBlockedBySkin(desc) then
+                    local fullLow = getPromptFullText(desc, nil):lower()
+                    local actLow = tostring(desc:GetAttribute("InteractText") or desc.ActionText or ""):lower()
+                    if actLow:find("knock", 1, true) or matchesBossTriggerKeyword(fullLow) then
                         local pPart = resolvePromptBasePart(desc, nil)
                         if pPart and not hasBlockedNodeAttr(pPart) then
                             local owner = desc:FindFirstAncestorOfClass("Model")
