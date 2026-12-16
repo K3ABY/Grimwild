@@ -4728,6 +4728,76 @@ local function runDungeon()
         return sum
     end
 
+    local function getStormslingerBisTier(itemData)
+        if type(itemData) ~= "table" then
+            return 0
+        end
+        local nameLow = tostring(itemData.ItemName or itemData.Name or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if nameLow == "" then
+            return 0
+        end
+        -- Explicitly exclude Courier's Charm ("Courier's Last Round") per Stormslinger build
+        if nameLow:find("courier", 1, true) and nameLow:find("last round", 1, true) then
+            return 0
+        end
+        -- Primary BiS (Tier 100)
+        if nameLow == "nightshade drop" or nameLow:find("nightshade earring", 1, true)
+            or nameLow == "stormglass coat" or nameLow == "stormglass stetson"
+            or (nameLow:find("stormglass", 1, true) and not nameLow:find("flintlock", 1, true) and itemData.IsEquipment)
+            or nameLow == "hollowheart charm"
+            or nameLow == "delver's treads" or nameLow:find("deepdelver", 1, true)
+            or nameLow == "emerald ring"
+            or nameLow == "orebore flintlocks" or nameLow == "grizzlebore flintlocks"
+            or nameLow == "plunderer's purse" or nameLow == "orehide girdle" or nameLow == "leechhide girdle"
+            or nameLow == "highwayman's cape"
+        then
+            return 100
+        end
+        -- Secondary BiS / DPS Alts (Tier 70)
+        if nameLow == "courier's duster" or nameLow == "courier's stetson"
+            or nameLow == "wyrmtooth charm" or nameLow == "murkwyrm's tooth" or nameLow:find("murkwyrm charm", 1, true)
+            or nameLow == "stormglass flintlocks"
+        then
+            return 70
+        end
+        return 0
+    end
+
+    local function evaluateGearUpgradeGain(candData, cmp, profile, isCraftEval)
+        if type(cmp) ~= "table" then
+            return -999
+        end
+        local baseGain = (cmp.Current == nil) and 100 or computeWeightedDeltas(cmp.Deltas, profile)
+        if getCurrentClassName() ~= "Stormslinger" then
+            return baseGain
+        end
+
+        local candTier = getStormslingerBisTier(candData)
+        local curData = nil
+        if type(cmp.Current) == "table" then
+            curData = (cmp.Current.ItemId and ItemsData[cmp.Current.ItemId]) or cmp.Current
+        end
+        local curTier = getStormslingerBisTier(curData)
+
+        -- Never overwrite an equipped Stormslinger BiS piece with a non-BiS / lower-tier piece
+        if curTier > candTier then
+            return -999
+        end
+        -- Strongly prioritize crafting & equipping Stormslinger BiS pieces first!
+        if candTier > curTier then
+            return 500 + (candTier * 10) + math.max(0, baseGain)
+        end
+        -- Don't waste materials re-crafting the exact same BiS piece already equipped in that slot
+        if isCraftEval and candTier > 0 and curData then
+            local cName = tostring(candData.ItemName or candData.Name or ""):lower()
+            local eName = tostring(curData.ItemName or curData.Name or ""):lower()
+            if cName ~= "" and cName == eName and baseGain <= 0.5 then
+                return -999
+            end
+        end
+        return baseGain
+    end
+
     local function runAutoEquipPass(profile)
         if not Config.AutoEquipGear then return false end
         local okLock, locked = pcall(InventoryHandler.IsGearLocked, InventoryHandler)
@@ -4746,8 +4816,8 @@ local function runDungeon()
                 if not (itemData.Category == "OffHand" and isTwoHanded) then
                     local okCmp, cmp = pcall(InventoryHandler.GetComparison, InventoryHandler, itemData, item)
                     if okCmp and type(cmp) == "table" then
-                        local gain = (cmp.Current == nil) and 100 or computeWeightedDeltas(cmp.Deltas, profile)
-                        if cmp.Current == nil or gain > 0.05 then
+                        local gain = evaluateGearUpgradeGain(itemData, cmp, profile, false)
+                        if gain > 0.05 then
                             setStatus("Equip: " .. tostring(itemData.ItemName or itemData.Name or item.ItemId))
                             local okEq, eqRes = pcall(InventoryHandler.TryEquip, InventoryHandler, item)
                             if okEq and eqRes then
@@ -7767,8 +7837,8 @@ local function runDungeon()
                         if not (st.Result.Category == "OffHand" and twoHandEquipped) then
                             local okCmp, cmp = pcall(InventoryHandler.GetComparison, InventoryHandler, st.Result, nil)
                             if okCmp and type(cmp) == "table" then
-                                local gain = (cmp.Current == nil) and 100 or computeWeightedDeltas(cmp.Deltas, profile)
-                                if cmp.Current == nil or gain > bestGain then
+                                local gain = evaluateGearUpgradeGain(st.Result, cmp, profile, true)
+                                if gain > bestGain then
                                     bestGain = gain
                                     bestState = st
                                 end
@@ -7972,13 +8042,32 @@ local function runDungeon()
 
         -- 10. Spend Stat Points while available
         if Config.AutoSpendStats then
+            local curCls = getCurrentClassName()
             local guardIter = 0
             while Running and guardIter < 30 do
                 local okSpend, canSpend = pcall(InventoryHandler.CanSpendPoints, InventoryHandler)
                 if not (okSpend and canSpend) then break end
                 guardIter = guardIter + 1
-                statFlip = not statFlip
-                local statName = statFlip and profile.Primary or profile.Secondary
+
+                local statName = nil
+                if curCls == "Stormslinger" then
+                    -- Stormslinger custom build: Top up DEX to 10 -> 2:1 CON:STR until 20 CON -> Full pivot into STR
+                    local liveChar = LocalPlayer.Character
+                    local dexVal = liveChar and tonumber(liveChar:GetAttribute("Dexterity")) or 0
+                    local conVal = liveChar and tonumber(liveChar:GetAttribute("Constitution")) or 0
+                    if dexVal < 10 then
+                        statName = "Dexterity"
+                    elseif conVal < 20 then
+                        env.GrimwildsStormStatStep = (tonumber(env.GrimwildsStormStatStep) or 0) + 1
+                        statName = ((env.GrimwildsStormStatStep % 3) ~= 0) and "Constitution" or "Strength"
+                    else
+                        statName = "Strength"
+                    end
+                else
+                    statFlip = not statFlip
+                    statName = statFlip and profile.Primary or profile.Secondary
+                end
+
                 setStatus(state .. ": +1 " .. statName)
                 local okInv, spent = invokeWithTimeout(RequestPlayer, 4.5, "SpendStatPoint", statName)
                 if not (okInv and spent) then break end
