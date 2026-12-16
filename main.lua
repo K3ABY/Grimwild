@@ -126,6 +126,7 @@ local DEFAULT_CONFIG = {
     BargainChoice = "Refuse",       -- "Refuse" or "Sell"
     AutoVotePaths = true,
     AutoVoteEvents = true,
+    AvoidWalkingRooms = true,       -- Avoid Gather / walking encounters when non-walking paths exist
     AutoGather = true,
     CampPathThreshold = 0.60,       -- 0.20 .. 0.90
     AvoidBossThreshold = 0.65,      -- 0.20 .. 0.95
@@ -2114,6 +2115,14 @@ local function createUI()
                 Config.AutoVoteEvents = state
             end,
         }, "AutoVoteEvents")
+
+        AdvVoteSec:Toggle({
+            Name = "Avoid Walking Rooms",
+            Default = Config.AvoidWalkingRooms,
+            Callback = function(state)
+                Config.AvoidWalkingRooms = state
+            end,
+        }, "AvoidWalkingRooms")
 
         AdvVoteSec:Toggle({
             Name = "Subclass Priority",
@@ -7454,6 +7463,69 @@ local function runDungeon()
             local bestScore = -1e9
             local bestReason = nil
 
+            local cachedWalkingEncounterTitles = nil
+            local function isWalkingEncounterCard(roomTypeStr, titleStr, catName)
+                local titleLow = tostring(titleStr or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+                if titleLow:find("waystation", 1, true) then
+                    return false
+                end
+                if catName == "Gather" then
+                    return true
+                end
+                if roomTypeStr:find("GATHER", 1, true)
+                    or roomTypeStr:find("CAVE", 1, true)
+                    or roomTypeStr:find("DELVE", 1, true)
+                    or roomTypeStr:find("CAIRN", 1, true)
+                    or roomTypeStr:find("STRONGHOLD", 1, true)
+                    or roomTypeStr:find("EXPEDITION", 1, true)
+                    or roomTypeStr:find("GROTTO", 1, true)
+                then
+                    return true
+                end
+
+                if not cachedWalkingEncounterTitles then
+                    cachedWalkingEncounterTitles = {
+                        ["coven's cave"] = true,
+                        ["the goblin fort"] = true,
+                        ["the heart tree"] = true,
+                        ["the hedgewood"] = true,
+                        ["the delvers' hoard"] = true,
+                        ["the pale hedge"] = true,
+                        ["the red cairn"] = true,
+                        ["rootmaw cave"] = true,
+                        ["the saintsmire"] = true,
+                        ["the stormbreak"] = true,
+                        ["the tithe hold"] = true,
+                        ["the collapse"] = true,
+                        ["the night shift"] = true,
+                        ["the sapworks"] = true,
+                        ["the grotto"] = true,
+                    }
+                    pcall(function()
+                        local dataFolder = ReplicatedStorage:FindFirstChild("Data")
+                        local encFolder = dataFolder and dataFolder:FindFirstChild("Encounters")
+                        if encFolder then
+                            for _, mod in ipairs(encFolder:GetChildren()) do
+                                if mod:IsA("ModuleScript") then
+                                    local okReq, enc = pcall(require, mod)
+                                    if okReq and type(enc) == "table" and (enc.MapType == "Gather" or enc.EncounterType == "Gather") then
+                                        if type(enc.MapName) == "string" and enc.MapName ~= "" then
+                                            cachedWalkingEncounterTitles[enc.MapName:lower()] = true
+                                        end
+                                        cachedWalkingEncounterTitles[mod.Name:lower()] = true
+                                    end
+                                end
+                            end
+                        end
+                    end)
+                end
+
+                if titleLow ~= "" and cachedWalkingEncounterTitles[titleLow] then
+                    return true
+                end
+                return false
+            end
+
             for i, card in pairs(UI.PathCards) do
                 if type(i) == "number"
                     and i ~= UI.LobbyVoteIndex
@@ -7539,6 +7611,12 @@ local function runDungeon()
                         if category == "Camp" and hpRatio < 0.85 then score = score + 60 end
                         if category == "Event" then score = score + 25 end
                         if roomType:find("ELITE") then score = score - 35 end
+                    end
+
+                    -- 4. Avoid Walking / Gather Encounters when AvoidWalkingRooms is ON (picks Fight/Event/Camp/Combat Boss first!)
+                    if Config.AvoidWalkingRooms and not isVeiled and isWalkingEncounterCard(roomType, cardTitle, category) then
+                        score = score - 400
+                        cardReason = string.format("Voting [AvoidWalk Fallback]: %s (#%d)", (cardTitle ~= "" and cardTitle or category), i)
                     end
 
                     if score > bestScore then
