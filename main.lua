@@ -8815,101 +8815,7 @@ local function runDungeon()
 
             local mapPrompts, _, mapFolder = getCachedMapInteractables()
 
-            -- A. Collect reachable loot/interactables on the CURRENT ring first before riding the lift up!
-            if Config.AutoGather and gatherStage < Config.FleeGatherAtStage then
-                local ringLoot = {}
-                if folder then
-                    for _, model in ipairs(folder:GetChildren()) do
-                        if model:IsA("Model") and not EXCLUDED_GATHER_MODELS[model.Name] then
-                            local isFeatModel = (model.Name == "Feat")
-                            local allowFeat = isFeatModel and Config.AutoMinigame and (model:GetAttribute("FeatKind") ~= "Run")
-                            local isBossOnly = (not GATHER_NODE_NAMES[model.Name]) and (not isFeatModel) and matchesBossTriggerKeyword(model.Name)
-                            if (GATHER_NODE_NAMES[model.Name] or allowFeat or (not isFeatModel and not isBossOnly))
-                                and isInteractableUsable(model, 3)
-                            then
-                                local iPart = model:FindFirstChild("InteractionPart")
-                                if iPart and math.abs(iPart.Position.Y - hrp.Position.Y) <= RING_Y_TOL then
-                                    local dist = computeDistanceToTarget(hrp.Position, iPart.Position)
-                                    local kindAttr = tostring(model:GetAttribute("Kind") or "")
-                                    local dispLabel = (kindAttr ~= "" and (model.Name .. " (" .. kindAttr .. ")")) or model.Name
-                                    table.insert(ringLoot, {
-                                        Key = model,
-                                        Model = model,
-                                        Prompt = nil,
-                                        Label = dispLabel,
-                                        Dist = dist,
-                                    })
-                                end
-                            end
-                        end
-                    end
-                end
-
-                local HEART_LOOT_KEYWORDS = {
-                    "search", "pick", "take", "open", "cut", "pry", "grab", "free", "light",
-                    "return", "calm", "pod", "knot", "whetstone", "candle", "larder",
-                    "holdout", "cache", "chest", "glint", "hoard", "loot", "acorn", "chime", "clutch",
-                }
-                local HEART_SKIP_KEYWORDS = {
-                    "lift", "ride", "call", "crank", "hoist", "rail", "turn back", "stay",
-                    "wake", "overseer", "fling", "launch", "down", "ascend", "lever", "elevator",
-                    "talk", "speak", "chat", "villager", "vendor", "shop", "trade", "npc",
-                }
-                if mapFolder then
-                    for _, inst in ipairs(mapPrompts) do
-                        if inst and inst.Parent and inst.Enabled and not isPromptBlockedBySkin(inst) and canAttemptTrigger(inst, 3) then
-                            local pPart = resolvePromptBasePart(inst, nil)
-                            local pPos = (inst.Parent:IsA("Attachment") and inst.Parent.WorldPosition) or (pPart and pPart.Position)
-                            if pPart and pPos and not hasBlockedNodeAttr(pPart) and math.abs(pPos.Y - hrp.Position.Y) <= RING_Y_TOL then
-                                local fullLow = getPromptFullText(inst, pPart):lower()
-                                local skipIt = false
-                                for _, sk in ipairs(HEART_SKIP_KEYWORDS) do
-                                    if fullLow:find(sk, 1, true) then
-                                        skipIt = true
-                                        break
-                                    end
-                                end
-                                if not skipIt then
-                                    local isLoot = (inst.Name == "SearchPrompt")
-                                    if not isLoot then
-                                        for _, lk in ipairs(HEART_LOOT_KEYWORDS) do
-                                            if fullLow:find(lk, 1, true) then
-                                                isLoot = true
-                                                break
-                                            end
-                                        end
-                                    end
-                                    if isLoot then
-                                        local lbl = tostring(inst:GetAttribute("InteractText") or (inst.ActionText ~= "" and inst.ActionText) or "Collect")
-                                        table.insert(ringLoot, {
-                                            Key = inst,
-                                            Model = nil,
-                                            Prompt = inst,
-                                            Label = lbl,
-                                            Dist = computeDistanceToTarget(hrp.Position, pPos),
-                                        })
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-
-                table.sort(ringLoot, function(a, b) return a.Dist < b.Dist end)
-                local pickedLoot = ringLoot[1]
-                if pickedLoot then
-                    moveAndInteract(pickedLoot.Model, pickedLoot.Prompt, {
-                        Label = "HeartTree: " .. pickedLoot.Label,
-                        AttemptKey = pickedLoot.Key,
-                        MaxTries = 3,
-                        Timeout = 16,
-                        AllowedStates = { Gather = true },
-                    })
-                    return getPromptCooldown()
-                end
-            end
-
-            -- B. Not on the Cathedral ring yet -> Find and ride the Lift UP to the next ring!
+            -- A. Skip all map looting in HeartTree: rush straight to the Lift UP when below the Cathedral!
             if Config.AutoSummonBoss and not onTopRing then
                 local liftCandidates = {}
                 local function considerHeartLiftPrompt(inst, ownerModel)
@@ -9032,6 +8938,29 @@ local function runDungeon()
                 -- Do NOT fall through to walk straight toward a Y=220 gate from a lower ring
                 setStatus(string.format("HeartTree: Looking for Lift (Y=%.0f / %.0f)...", hrp.Position.Y, gateY))
                 return 0.40
+            end
+
+            -- B. On the Cathedral ring -> Go straight to the Boss Gate ("Wake the Overseer") without looting!
+            if Config.AutoSummonBoss and onTopRing and gateMouth then
+                if LocalPlayer:GetAttribute("GatherLeaving") == "Gate" then
+                    if Config.ClickToMoveFallback and gatePart and computeDistanceToTarget(hrp.Position, gatePart.Position) > 10 then
+                        clickToMoveToTarget(gatePart.Position, 7, 10, gateMouth, { Gather = true })
+                    end
+                    setStatus("HeartTree: Challenging Overseer...")
+                    return 0.40
+                end
+                if canAttemptBossTrigger(gateMouth) then
+                    moveAndInteract(gateMouth, nil, {
+                        Label = "Wake the Overseer",
+                        IsBoss = true,
+                        CooldownOnly = true,
+                        Timeout = 22,
+                        AllowedStates = { Gather = true },
+                    })
+                    return getPromptCooldown()
+                end
+                setStatus("HeartTree: Approaching Boss Gate...")
+                return 0.25
             end
         end
 
