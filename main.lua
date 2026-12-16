@@ -275,19 +275,122 @@ local function getSafeUiParent()
 end
 
 -- ============================================================================
--- PERSISTENT JSON STORAGE (SkillPriority + BoonWhitelist + BoonBlacklist)
+-- PERSISTENT JSON STORAGE (Full Config + Custom Lists — Auto-Saved & Auto-Loaded)
 -- ============================================================================
 local CUSTOM_LISTS_FOLDER = "GrimwildsAuto"
 local CUSTOM_LISTS_PATH = "GrimwildsAuto/custom_lists.json"
+local FULL_CONFIG_PATH = "GrimwildsAuto/config.json"
+local lastSavedConfigJson = nil
+
+local function ensureConfigFolders()
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        if not isfolder(CUSTOM_LISTS_FOLDER) then
+            pcall(makefolder, CUSTOM_LISTS_FOLDER)
+        end
+        local settingsDir = CUSTOM_LISTS_FOLDER .. "/settings"
+        if not isfolder(settingsDir) then
+            pcall(makefolder, settingsDir)
+        end
+    end
+end
+
+local function serializeConfigForSave()
+    local out = {}
+    for k, defVal in pairs(DEFAULT_CONFIG) do
+        local cur = Config[k]
+        if cur == nil then
+            cur = defVal
+        end
+        if k == "PathPriority" then
+            out[k] = normalizePathPriorityList(cur)
+        elseif k == "SkillPriority" then
+            local clean = {}
+            if type(cur) == "table" then
+                for _, v in ipairs(cur) do
+                    if type(v) == "string" and v ~= "" then
+                        table.insert(clean, v)
+                    end
+                end
+            end
+            out[k] = clean
+        elseif k == "UiScale" then
+            out[k] = math.clamp(math.round(tonumber(cur) or 100), 50, 140)
+        elseif type(defVal) == "boolean" then
+            out[k] = (cur == true)
+        elseif type(defVal) == "number" then
+            out[k] = tonumber(cur) or defVal
+        elseif type(defVal) == "string" then
+            out[k] = tostring(cur or "")
+        end
+    end
+    return out
+end
+
+local function saveFullConfigJson()
+    local savedOk = false
+    local errReason = nil
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(writefile) ~= "function" then
+            errReason = "Executor has no writefile()"
+            return
+        end
+        local ok, err = pcall(function()
+            ensureConfigFolders()
+            local encoded = HttpService:JSONEncode(serializeConfigForSave())
+            writefile(FULL_CONFIG_PATH, encoded)
+            lastSavedConfigJson = encoded
+            savedOk = true
+        end)
+        if not ok then
+            errReason = tostring(err)
+        end
+    end)
+    return savedOk, errReason
+end
+
+local function loadFullConfigJson()
+    local loadedOk = false
+    callWithIdentity(EXECUTOR_IDENTITY, function()
+        if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+        pcall(function()
+            if not isfile(FULL_CONFIG_PATH) then return end
+            local raw = readfile(FULL_CONFIG_PATH)
+            if type(raw) ~= "string" or raw == "" then return end
+            local decoded = HttpService:JSONDecode(raw)
+            if type(decoded) ~= "table" then return end
+            for k, defVal in pairs(DEFAULT_CONFIG) do
+                local savedVal = decoded[k]
+                if savedVal ~= nil then
+                    if k == "PathPriority" and type(savedVal) == "table" then
+                        Config.PathPriority = normalizePathPriorityList(savedVal)
+                    elseif k == "SkillPriority" and type(savedVal) == "table" then
+                        local clean = {}
+                        for _, v in ipairs(savedVal) do
+                            if type(v) == "string" and v ~= "" then
+                                table.insert(clean, v)
+                            end
+                        end
+                        Config.SkillPriority = clean
+                    elseif k == "UiScale" and type(savedVal) == "number" then
+                        Config.UiScale = math.clamp(math.round(savedVal), 50, 140)
+                    elseif type(savedVal) == type(defVal) then
+                        Config[k] = savedVal
+                    end
+                end
+            end
+            lastSavedConfigJson = raw
+            loadedOk = true
+        end)
+    end)
+    return loadedOk
+end
 
 local function saveCustomListsJson()
     local savedOk = false
     callWithIdentity(EXECUTOR_IDENTITY, function()
         if type(writefile) ~= "function" then return end
         pcall(function()
-            if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(CUSTOM_LISTS_FOLDER) then
-                makefolder(CUSTOM_LISTS_FOLDER)
-            end
+            ensureConfigFolders()
             local data = {
                 UiScale = math.clamp(math.round(tonumber(Config.UiScale) or 100), 50, 140),
                 SkillPriority = type(Config.SkillPriority) == "table" and Config.SkillPriority or {},
@@ -300,6 +403,7 @@ local function saveCustomListsJson()
             savedOk = true
         end)
     end)
+    saveFullConfigJson()
     return savedOk
 end
 
@@ -343,9 +447,32 @@ local function loadCustomListsJson()
     return loadedOk
 end
 
+-- Load legacy custom lists first, then override with full config.json (most complete & recent)
 loadCustomListsJson()
+loadFullConfigJson()
+if lastSavedConfigJson == nil then
+    pcall(function()
+        lastSavedConfigJson = HttpService:JSONEncode(serializeConfigForSave())
+    end)
+end
 env.GrimwildsSaveCustomLists = saveCustomListsJson
 env.GrimwildsLoadCustomLists = loadCustomListsJson
+env.GrimwildsSaveConfig = saveFullConfigJson
+env.GrimwildsLoadConfig = loadFullConfigJson
+
+-- Background auto-save watcher: automatically persists ANY Config change within ~0.8s (survives teleports & rejoins!)
+task.spawn(function()
+    while Running do
+        task.wait(0.8)
+        if not Running then break end
+        local okEnc, curJson = pcall(function()
+            return HttpService:JSONEncode(serializeConfigForSave())
+        end)
+        if okEnc and type(curJson) == "string" and curJson ~= lastSavedConfigJson then
+            saveFullConfigJson()
+        end
+    end
+end)
 
 local function parseKeywordList(csvStr)
     local out = {}
@@ -370,6 +497,7 @@ local function formatSessionDuration(sec)
 end
 
 env.GrimwildsAutoCleanup = function()
+    pcall(saveFullConfigJson)
     Running = false
     if type(ActiveMoveCleanup) == "function" then
         pcall(ActiveMoveCleanup)
@@ -2393,9 +2521,29 @@ local function createUI()
             end,
         })
 
+        SetWebhookSec:Button({
+            Name = "Save Config Now",
+            Callback = function()
+                local ok, err = saveFullConfigJson()
+                callWithIdentity(EXECUTOR_IDENTITY, function()
+                    pcall(function()
+                        Window:Notify({
+                            Title = ok and "Config Saved" or "Config Save Failed",
+                            Description = ok and ("Saved to " .. FULL_CONFIG_PATH) or tostring(err or "writefile failed"),
+                            Lifetime = 4,
+                        })
+                    end)
+                end)
+            end,
+        })
+
         pcall(function()
+            callWithIdentity(EXECUTOR_IDENTITY, ensureConfigFolders)
             MacLib:SetFolder("GrimwildsAuto")
             SettingsTab:InsertConfigSection("Right")
+            if type(MacLib.LoadAutoLoadConfig) == "function" then
+                MacLib:LoadAutoLoadConfig()
+            end
         end)
 
         pcall(function()
