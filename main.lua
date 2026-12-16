@@ -9149,23 +9149,39 @@ local function runDungeon()
                         return
                     end
                     local fullLow = getPromptFullText(inst, pPart):lower()
-                    if fullLow:find("turn back", 1, true) or fullLow:find("stay", 1, true) or fullLow:find("hold rail", 1, true) or fullLow:find("rail", 1, true) then
+                    -- Strictly ignore launchers/flings, skybolt, rails, exit, and non-lift prompts
+                    if fullLow:find("turn back", 1, true)
+                        or fullLow:find("stay", 1, true)
+                        or fullLow:find("rail", 1, true)
+                        or fullLow:find("fling", 1, true)
+                        or fullLow:find("launch", 1, true)
+                        or fullLow:find("spring", 1, true)
+                        or fullLow:find("catapult", 1, true)
+                        or fullLow:find("skybolt", 1, true)
+                        or fullLow:find("ballista", 1, true)
+                        or fullLow:find("bough", 1, true)
+                        or fullLow:find("branch", 1, true)
+                        or fullLow:find("chime", 1, true)
+                        or fullLow:find("larder", 1, true)
+                        or fullLow:find("knot", 1, true)
+                        or fullLow:find("candle", 1, true)
+                        or fullLow:find("whetstone", 1, true)
+                        or fullLow:find("holdout", 1, true)
+                        or fullLow:find("pod", 1, true)
+                    then
                         return
                     end
                     local isDown = fullLow:find("down", 1, true) or fullLow:find("lower", 1, true) or fullLow:find("descend", 1, true)
                     local isCall = fullLow:find("call", 1, true)
                     local isLiftWord = fullLow:find("lift", 1, true)
-                        or fullLow:find("ride", 1, true)
+                        or fullLow:find("elevator", 1, true)
+                        or fullLow:find("ride up", 1, true)
+                        or fullLow:find("go up", 1, true)
+                        or fullLow:find("send up", 1, true)
                         or fullLow:find("ascend", 1, true)
                         or fullLow:find("hoist", 1, true)
                         or fullLow:find("crank", 1, true)
-                        or fullLow:find("elevator", 1, true)
                         or fullLow:find("cage", 1, true)
-                        or fullLow:find("go up", 1, true)
-                        or fullLow:find("send up", 1, true)
-                        or fullLow:find("up", 1, true)
-                        or fullLow:find("lever", 1, true)
-                    local isFling = fullLow:find("fling", 1, true) or fullLow:find("launch", 1, true)
 
                     local prio = nil
                     local kindTag = "Ride"
@@ -9175,9 +9191,6 @@ local function runDungeon()
                     elseif isLiftWord and not isDown then
                         prio = 1
                         kindTag = "Ride"
-                    elseif isFling then
-                        prio = 3
-                        kindTag = "Fling"
                     end
                     if not prio then
                         return
